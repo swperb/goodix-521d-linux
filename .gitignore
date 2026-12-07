@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+# Offline harness build outputs (built from source; see tools/linux/harness/build.sh)
+tools/linux/harness/harness
+tools/linux/harness/nbis_imgs
+tools/linux/harness/pipeline.inc
+# Lab working dir (regenerated; see tools/linux/lab/README.md)
+tools/linux/lab/*.npy
+tools/linux/lab/*.png
+tools/linux/lab/nb_*/
