@@ -21,7 +21,9 @@ keep working, and it never writes to the sensor's key storage.
 | TLS session with the device key; images captured | ✅ |
 | Two 2021 driver bugs fixed (register `0x022c`, OTP calibration bytes) | ✅ |
 | Per-touch image pipeline (replaces swipe stitching) | ✅ ridges visible |
-| Reliable, safe matching | ❌ not achievable with open methods so far: best case accepts ~50% of genuine touches at ~1-in-200 false accepts (login needs ~1-in-50,000). Images are now clean (flat-field from no-finger frames), so the gap is the matcher. See [docs/image-quality.md](docs/image-quality.md). **Don't enable fingerprint login with this driver.** |
+| Matching with open methods (NBIS etc.) | ❌ best case ~50% of genuine touches at ~1-in-200 false accepts; see [docs/image-quality.md](docs/image-quality.md) |
+| Matching with Goodix's own algorithm, loaded from this machine's Windows install by our own PE loader (no Wine) | ✅ enrol and verify through fprintd on the GA503QR; 0 of 198 impostor attempts accepted offline. See [docs/goodix-engine.md](docs/goodix-engine.md) |
+| Fingerprint login (sudo, polkit, lock screen) | ⏳ not enabled yet: in daily-use testing first |
 | Power-button touch → automatic sign-in | ⏳ design in [docs/boot-touch.md](docs/boot-touch.md) |
 
 ## Layout
@@ -34,6 +36,8 @@ keep working, and it never writes to the sensor's key storage.
 | [docs/key-from-windows.md](docs/key-from-windows.md) | Getting the key out of Windows, and installing it |
 | [docs/fingerprint.md](docs/fingerprint.md) | Protocol and sensor findings |
 | [docs/windows-matcher.md](docs/windows-matcher.md) | What the Windows matcher is (Goodix Milan_Flat, SGX) and why it can't be shipped |
+| [docs/goodix-engine.md](docs/goodix-engine.md) | Running that matcher on Linux: loader, helper, libfprint hook, setup |
+| [linux/goodix-engine/](linux/goodix-engine/) | The PE loader, the Windows API it provides, the helper, and offline test tools |
 | [docs/fingerprint-key-recovery.md](docs/fingerprint-key-recovery.md) | How the GA503QR key was recovered |
 | [goodix-protocol/](goodix-protocol/) | Rust crate for the wire protocol, tested against captured bytes |
 | [windows/](windows/) | Windows-side capture, dump, key-scan and unseal scripts |
@@ -45,10 +49,14 @@ keep working, and it never writes to the sensor's key storage.
 cd libfprint && makepkg -si
 ```
 
-Then follow [docs/key-from-windows.md](docs/key-from-windows.md), and enroll:
+Then follow [docs/key-from-windows.md](docs/key-from-windows.md) for the sensor
+key, copy Goodix's engine from your own Windows partition (read-only mount;
+these files are never redistributed), and enroll:
 
 ```bash
-omarchy setup security fingerprint
+sudo tools/linux/fetch-goodix-engine.sh   # installs into /var/lib/fprint/goodix-engine
+fprintd-enroll
+fprintd-verify
 ```
 
 ## What the patch changes in the community driver

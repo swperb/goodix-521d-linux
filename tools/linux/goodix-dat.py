@@ -4,7 +4,7 @@ store, C:\\ProgramData\\Goodix\\goodix.dat (read it from a read-only mount of
 the Windows partition: tools/linux/mount-windows-ro.sh).
 
 Format: 4-byte magic "NLVF", then records of
-  name (128 bytes, UTF-16LE, NUL-padded) | length (u32 LE) | data | 4 bytes
+  name (128 bytes, UTF-16LE, NUL-padded) | length (u32 LE) | 4 bytes | data
 On the GA503QR: Otp (64), FdtBase (16), NavBase (3200), ImageBase (10240 =
 80x64 u16 LE, a no-finger base frame captured in "clear" mode), CaliData.
 
@@ -22,7 +22,7 @@ def records(data):
     while o + 132 <= len(data):
         name = data[o:o + 128].decode("utf-16le").split("\x00")[0]
         (ln,) = struct.unpack_from("<I", data, o + 128)
-        yield name, data[o + 132:o + 132 + ln]
+        yield name, data[o + 136:o + 136 + ln]
         o += 132 + ln + 4
 
 

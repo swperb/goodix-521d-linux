@@ -22,6 +22,2147 @@ index 104ce5e6..c5c266de 100644
  usb:v27C6p5301*
  usb:v27C6p530C*
  usb:v27C6p532D*
+diff --git c/libfprint/drivers/goodixtls/engine/goodix_alg.h w/libfprint/drivers/goodixtls/engine/goodix_alg.h
+new file mode 100644
+index 00000000..d0d3468b
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/engine/goodix_alg.h
+@@ -0,0 +1,310 @@
++/*
++ * goodix_alg.h - calling convention for the Goodix "Milan_v_3.01.09.11"
++ * fingerprint algorithm exported by GoodixEngineAdapter.dll (x64, MS ABI).
++ *
++ * Written from reverse-engineering notes; declarations only. All exports
++ * use the Microsoft x64 calling convention. Resolve them by name from the
++ * PE loader and cast to the pfn_* types below.
++ *
++ * Tags used in the comments:
++ *   [V] verified from code (decompiler output plus disassembly) and/or Windows logs
++ *   [I] inferred: consistent with the code, but not directly proven
++ *   [?] unknown or guessed
++ *
++ * IMPORTANT: every piece of algorithm state is a DLL global (calibration,
++ * preprocessor mode, enroll mode, identify feature cache). Nothing is
++ * thread-safe and there is no lock. Use one thread and one enroll
++ * session at a time.
++ */
++#ifndef GOODIX_ALG_H
++#define GOODIX_ALG_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++#ifndef WINAPI
++#define WINAPI __attribute__((ms_abi))
++#endif
++
++/* ------------------------------------------------------------------ */
++/* Sensor constants for 27c6:521d (chip GF5298, id 0x220fa6)           */
++/* ------------------------------------------------------------------ */
++#define GX_SENSOR_TYPE      12      /* [V] Windows passes 12 (logs + table) */
++#define GX_WIDTH            80      /* [V] cols */
++#define GX_HEIGHT           64      /* [V] rows */
++#define GX_RAW_BYTES        (GX_WIDTH * GX_HEIGHT * 2)   /* 10240, u16 12-bit */
++#define GX_IMG_BYTES        (GX_WIDTH * GX_HEIGHT)       /* 5120, u8 output   */
++#define GX_AUX_BYTES        0x4c98  /* preprocessor memsets this many [V]       */
++#define GX_AUX_USED         0x4c90  /* bytes the engine keeps and passes on [V] */
++#define GX_CALIDATA_LEN     0x224b0 /* preprocess_get_calidata_len() [V]       */
++#define GX_CALIB_STATE_LEN  0x3048c /* preprocessor_get_CalibParam() size [V]  */
++
++/* Windows engine configuration for this sensor (engine log) [V] */
++#define GX_WIN_MAX_TEMPLATES   50   /* "MaxTmp"; enrolStartEx clamps to 50 */
++#define GX_WIN_ENROLL_SAMPLES  18   /* "GeneralSamples" */
++#define GX_WIN_MIN_COVERAGE    65   /* "minImageCoverage" */
++#define GX_WIN_MIN_QUALITY     25   /* "minImageQuality" */
++#define GX_WIN_MAX_OVERLAY     85   /* "maxOverlayRatio": overlap with the whole template */
++#define GX_WIN_MAX_PREOVERLAY  75   /* "maxPreoverlayRatio": overlap with the previous sample */
++
++/* ------------------------------------------------------------------ */
++/* Image descriptor (0x30 bytes). The same layout is used for:          */
++/*   - preprocessor() input  : raw u16 frame (bits=16)                  */
++/*   - preprocessor() output : u8 preprocessed image (bits=8)           */
++/*   - enrolAddImage()/identifyImage() input (the preprocessor output)  */
++/* Field values are what wbdi's _LogicInitPPP (0x18005f297..f332) puts  */
++/* into its input (ctx+0x138) and output (ctx+0x168) descriptors. [V]   */
++/* ------------------------------------------------------------------ */
++typedef struct gx_image {
++    uint8_t  *data;       /* 0x00 pixel buffer (u16 raw / u8 processed)       [V] */
++    uint16_t  width;      /* 0x08 80                                           [V] */
++    uint16_t  height;     /* 0x0a 64                                           [V] */
++    uint16_t  rsv_0c;     /* 0x0c 0                                            [V] */
++    uint8_t   bits;       /* 0x0e 16 for raw, 8 for processed. enrol/identify
++                             reject the image unless this is 8                [V] */
++    uint8_t   channels;   /* 0x0f 1 (enrol/identify require 1)                 [V] */
++    uint8_t   rsv_10;     /* 0x10 0                                            [V] */
++    uint8_t   pad_11[3];
++    uint32_t  size;       /* 0x14 byte size of data. For the OUTPUT image the
++                             preprocessor copies exactly this many bytes, so
++                             set it to 5120 before calling                   [V] */
++    uint16_t  frames;     /* 0x18 1; enrol/identify require != 0              [V] */
++    uint16_t  pad_1a;
++    uint32_t  chip_id;    /* 0x1c OTP/chip id bytes (Windows: b[0x1a] |
++                             b[0x1b]<<8 | b[0x1c]<<16). The algorithm does not
++                             read it; 0 is fine                               [I] */
++    void     *aux_20;     /* 0x20 not read by the algorithm; set NULL          [I] */
++    uint8_t   quality;    /* 0x28 written by preprocessor(), read by enrol/identify [V] */
++    uint8_t   coverage;   /* 0x29 written by preprocessor(), read by enrol/identify [V] */
++    uint8_t   pad_2a[6];
++} gx_image;
++_Static_assert(sizeof(gx_image) == 0x30, "gx_image size");
++_Static_assert(offsetof(gx_image, size) == 0x14, "gx_image.size");
++_Static_assert(offsetof(gx_image, quality) == 0x28, "gx_image.quality");
++
++/* preprocessor_init() argument. Only data and the two dims are read:
++ * it reads h*w*2 bytes of u16 from data.                            [V] */
++typedef struct gx_base_image {
++    uint8_t   rsv_00[0x18];
++    uint16_t *data;       /* 0x18 empty-finger (base) raw frame, u16 80x64  [V] */
++    uint32_t  rsv_20;
++    int32_t   height;     /* 0x24 64 (wbdi stores cfg+0x41 here)            [V] */
++    int32_t   width;      /* 0x28 80 (wbdi stores cfg+0x40 here)            [V] */
++    uint32_t  rsv_2c;
++} gx_base_image;
++_Static_assert(offsetof(gx_base_image, data) == 0x18, "base.data");
++_Static_assert(offsetof(gx_base_image, width) == 0x28, "base.width");
++
++/* preprocessor() quality/coverage output (int[2]). Same order is used by
++ * enrolAddImage param 4 and identifyImage param 7.                    [V] */
++typedef struct gx_qc {
++    int32_t coverage;     /* [0] percent of the area covered by finger */
++    int32_t quality;      /* [1] 0..100 (quality is forced to 0 if coverage < 6) */
++} gx_qc;
++
++/* Enroll session returned by enrolStartEx (opaque; fields for reading). */
++typedef struct gx_enroll_session {
++    void   ***tmpl_box;   /* 0x00 -> box -> handle (enrolGetTemplate returns *tmpl_box) [V] */
++    int16_t  target;      /* 0x08 samples required (mode 0)                [V] */
++    int16_t  count;       /* 0x0a samples accepted so far                  [V] */
++    int32_t  progress;    /* 0x0c percent: count*100/target, capped at 100 [V] */
++    int32_t  overlap_prev;/* 0x10 overlap with previous sample, %  ("overlapRateToLastTemp") [V] */
++    int32_t  overlap_tmpl;/* 0x14 overlap with whole template, % ("overlapRateToBigTemp")    [V] */
++    int32_t  m1_a, m1_b;  /* 0x18/0x1c only written in mode 1              [V] */
++} gx_enroll_session;
++
++/* A "template handle" is a heap box (8 bytes) holding the pointer to the
++ * real template object. enrolGetTemplate, templateUnPack and the
++ * identifyImage candidate array all use this type. Free a handle from
++ * templateUnPack with templateDelete. Never free the handle from
++ * enrolGetTemplate yourself: enrolFinish frees it.                     [V] */
++typedef void *gx_template;           /* really: void ** */
++
++/* Return codes from the algorithm (not HRESULTs) */
++enum {
++    GX_OK                 = 0,
++    GX_ERR_STATE          = 0x80,       /* ppp_param_init/preprocessor_init not done, version mismatch, CRC fail */
++    GX_ERR_PARAM          = 0x81,       /* NULL ptr or bad image descriptor */
++    GX_ERR_NOMEM          = 0x82,
++    GX_ERR_UNSUPPORT      = 0x83,       /* identify: matcher failed ("GX_ALGO_UNSUPPORT") */
++    GX_ERR_LIVENESS       = 0x84,       /* preprocessor: liveness check failed */
++    GX_ERR_FEATURE        = 0x80000001, /* feature extraction failed (bad image) */
++    GX_ERR_TMPL_FULL      = 0x80000005, /* enrol: template already holds its max sub-templates */
++    GX_ERR_NO_FEATURE     = 0x80000006, /* enrol: [I] no usable features */
++    GX_ERR_PP_ALLOC       = 0x80000004, /* preprocessor internal alloc fail */
++    /* preprocessor "soft" codes. wbdi's PreProcessorUnify treats these as success: [V] */
++    GX_PP_WARN_29AA       = 0x29aa,     /* frame fix-up failed; outputs are NOT written and q/c = 0 */
++    GX_PP_WARN_7531       = 0x7531,     /* [?] finger-state flag from the finger-detect stage */
++    GX_PP_WARN_C351       = 0xc351,     /* [?] from the sub-pixel/aux stage */
++};
++
++/* ------------------------------------------------------------------ */
++/* Export prototypes (as function-pointer types)                       */
++/* ------------------------------------------------------------------ */
++
++/* sensor_type indexes a 13-row table. Use 12 for this sensor. Sets the
++ * dims/flags globals that everything else needs. Returns 0, or 0x81 if
++ * type >= 13. Call it first (the engine calls it in CreateContext and wbdi
++ * in _LogicInitPPP).                                                  [V] */
++typedef int      (WINAPI *pfn_ppp_param_init)(int sensor_type);
++
++typedef int      (WINAPI *pfn_getAlgorithmVersion)(char *out64);   /* "Milan_v_3.01.09.11" */
++
++/* --- calibration ------------------------------------------------- */
++typedef uint32_t (WINAPI *pfn_preprocess_get_calidata_len)(void);  /* 0x224b0 */
++/* Checks the version string at +0x22490 and two CRCs, then copies the
++ * blob into the globals. Returns 0, 0x80 on version/CRC fail, or 0x81 if
++ * len < 0x224b0.                                                      [V] */
++typedef int      (WINAPI *pfn_preprocess_load_calidata)(const void *buf, uint32_t len);
++/* Writes the current calibration to buf; *len must be >= 0x224b0.     [V] */
++typedef int      (WINAPI *pfn_preprocess_save_calidata)(void *buf, uint32_t *len);
++/* Resets to defaults (kr = 0x2000, base = 0). wbdi uses this when the
++ * load fails ("use default calidata").                                [V] */
++typedef int      (WINAPI *pfn_preprocess_init_calidata)(void);
++
++/* Sets the preprocessor's internal mode (0 = needs a base frame,
++ * 1 = ready). preprocessor_init sets it to 1 itself.                 [V] */
++typedef int      (WINAPI *pfn_preprocess_set_mode)(int mode);
++/* Returns 0 or 0x80 (ppp_param_init missing). It always rebuilds the
++ * "base" half of the calibration from the frame you give it, then sets
++ * mode 1, so the next preprocess_save_calidata stores that frame.     [V] */
++typedef int      (WINAPI *pfn_preprocessor_init)(gx_base_image *base);
++/* Zeroes ALL calibration state and mode. The engine's FreeContext calls it. */
++typedef int      (WINAPI *pfn_preprocessor_exit)(void);
++typedef int      (WINAPI *pfn_preprocessor_get_CalibParam)(void **state, uint32_t *len);
++
++/* --- per-capture preprocessing ----------------------------------- */
++/* One raw frame in, one 8-bit image plus quality/coverage out.
++ *  in       : bits=16, data = u16[80*64] (12-bit), size = 10240      [V]
++ *  purpose  : int*; *purpose = 1 when enrolling, 0 for verify/identify.
++ *             Windows sets it to (WinBio purpose == ENROLL(4)). Some
++ *             sensor-specific thresholds are relaxed when it is 1    [V]
++ *  aux      : out, GX_AUX_BYTES (0x4c98) zeroed and filled. Keep it: pass
++ *             the same buffer to enrolAddImage/identifyImage         [V]
++ *  out      : bits=8, data = u8[5120] caller-allocated, size = 5120.
++ *             Also gets out->quality and out->coverage               [V]
++ *  qc       : out int[2] = {coverage, quality}                       [V]
++ *  liveness : 1 runs LivenssDetection and returns 0x84 if it fails.
++ *             Windows: isEnableliveness=0 -> pass 0                  [V]/[I]
++ *  mode2    : 1 sets an internal flag (=2). Windows always passes 0  [V]
++ * Returns 0, or 0x29aa/0x7531/0xc351 (warnings), 0x80 (not initialised),
++ * 0x81 (NULL in/out), 0x84 (liveness).                               [V] */
++typedef int      (WINAPI *pfn_preprocessor)(gx_image *in, int *purpose, uint8_t *aux,
++                                            gx_image *out, gx_qc *qc,
++                                            char liveness, char mode2);
++
++/* Recomputes quality/coverage of an 8-bit image into qc and the img fields. */
++typedef void     (WINAPI *pfn_getQuality)(gx_image *img, gx_qc *qc);
++
++/* --- enrollment -------------------------------------------------- */
++/* max_tmpl : in/out. Clamped to 50, then overwritten with the real
++ *            capacity of the template object                          [V]
++ * mode     : 0 = fixed sample count (Windows); 1 = adaptive (unused)   [V]
++ * nsamples : mode 0: number of samples needed, 0 <= n <= *max_tmpl.
++ *            Windows passes 0 and then writes 18 into session->target,
++ *            so passing 18 here is equivalent                          [V]
++ * a4, a5   : mode-1 parameters only; pass 0                            [V]
++ * Returns a session pointer, or NULL if ppp_param_init was not called
++ * or the args are bad. Mode is stored in a DLL global.               [V] */
++typedef gx_enroll_session *(WINAPI *pfn_enrolStartEx)(uint32_t *max_tmpl, int mode,
++                                                      int nsamples, int a4, int a5);
++/* img : preprocessed 8-bit image (preprocessor's out)
++ * aux : the aux buffer the same preprocessor() call filled
++ * qc  : out {coverage, quality} copied from img
++ * Returns 0 when the sample is accepted (session->count++ and progress
++ * and overlap are updated). Once count >= target it returns 0 without
++ * adding anything. Other returns: 0x81/0x82, 0x80000001 (bad features),
++ * 0x80000005 (template full), 0x80000006.
++ * The engine treats 0x83 as fatal (restart the enroll) and anything else
++ * nonzero as a bad sample.                                           [V] */
++typedef int      (WINAPI *pfn_enrolAddImage)(gx_enroll_session *s, gx_image *img,
++                                             uint8_t *aux, gx_qc *qc);
++/* Removes the last sample (mode 0 only). The engine's IsNeedRollback calls
++ * it when overlap_tmpl > 85, or when count >= 6 and overlap_tmpl > 85 and
++ * overlap_prev > 75.                                                 [V] */
++typedef int      (WINAPI *pfn_enrolDeleteImage)(gx_enroll_session *s);
++/* *out = the template handle owned by the session. Returns 0 or 0x81. [V] */
++typedef int      (WINAPI *pfn_enrolGetTemplate)(gx_enroll_session *s, gx_template *out);
++/* Frees the session and its template. Pack the template first.        [V] */
++typedef int      (WINAPI *pfn_enrolFinish)(gx_enroll_session *s);
++
++/* --- template persistence ---------------------------------------- */
++typedef uint32_t (WINAPI *pfn_templateGetPackedSize)(gx_template t);  /* 0 if t bad [V] */
++typedef int      (WINAPI *pfn_templatePack)(gx_template t, void *out);  /* 0 / 0x81 / 0x80 [V] */
++/* buf/len : bytes from templatePack. extra: Windows passes NULL [V]/[?] */
++typedef int      (WINAPI *pfn_templateUnPack)(const void *buf, uint32_t len,
++                                              uint32_t *extra, gx_template *out);
++typedef void     (WINAPI *pfn_templateDelete)(gx_template t);
++
++/* --- matching ---------------------------------------------------- */
++/* img, aux : as for enrolAddImage (preprocessor outputs)
++ * cands    : array of ncand template handles. They are tried in order and
++ *            the first with score > 0 wins
++ * result   : out, index of the matching candidate, or 0xffffffff
++ * score    : out, > 0 means match (Windows logs 101 and 111 for matches,
++ *            -100 for a reject). Windows accepts when result >= 0 and
++ *            score > 0                                               [V]
++ * qc       : out {coverage, quality} copied from img                [V]
++ * param8   : passed to the matcher and stored; Windows always passes 0 [V] (meaning [?])
++ * study    : Windows passes isEnableStudy (= 1, also set by bit3 of the
++ *            sample flags). Lets templateStudy update the template   [V]/[I]
++ * Returns 0 (even when nothing matches; check result and score), 0x81,
++ * 0x82, 0x80000001 (feature extraction failed), 0x83 (matcher error).
++ * Caches the extracted features and the matched template in globals for
++ * templateStudy.                                                     [V] */
++typedef int      (WINAPI *pfn_identifyImage)(gx_image *img, uint8_t *aux,
++                                             gx_template *cands, uint32_t ncand,
++                                             uint32_t *result, int32_t *score,
++                                             gx_qc *qc, uint32_t param8, uint8_t study);
++/* Call after a successful identify. It merges the cached sample into the
++ * matched template (cands[result], in place), writes *update_status
++ * (0 = no change, >0 = template changed, so re-pack and save it) and
++ * frees the cached features. Returns 0 or the error code.            [V] */
++typedef int      (WINAPI *pfn_templateStudy)(int *update_status);
++/* No-op stub (returns 0). Windows calls it when update_status > 1.    [V] */
++typedef int      (WINAPI *pfn_identifyUpdate)(void);
++/* Template vs template (duplicate check). a = new template handle,
++ * b = handle whose object holds a list of sub-templates, a3 = chip id,
++ * *index = matching sub-template or 0xffffffff.                      [I] */
++typedef int      (WINAPI *pfn_identifytemplate)(gx_template a, gx_template b,
++                                                uint64_t a3, uint32_t *index);
++
++/* ------------------------------------------------------------------ */
++/* Calibration blob layout (GX_CALIDATA_LEN bytes) [V from load/save]  */
++/* ------------------------------------------------------------------ */
++#define GX_CALI_OFF_CRC_KR     0x00000  /* u32 CRC32 over kr[]  (init 0xffffffff) */
++#define GX_CALI_OFF_CRC_BASE   0x00004  /* u32 CRC32 over base[]                 */
++#define GX_CALI_OFF_KR         0x00008  /* u16[h*w] per-pixel gain, 0x2000 = 1.0  */
++#define GX_CALI_OFF_BASE       0x09928  /* u16[h*w] base (empty-finger) frame + offset */
++#define GX_CALI_OFF_BLK1       0x13248  /* 0x800 bytes                            */
++#define GX_CALI_OFF_BLK2       0x13a48  /* 0x4a60 bytes                           */
++#define GX_CALI_OFF_STATE0     0x18488  /* u32 state flag                         */
++#define GX_CALI_OFF_BLK3       0x1848c  /* 0xa000 bytes                           */
++#define GX_CALI_OFF_U32_END    0x2248c  /* u32                                    */
++#define GX_CALI_OFF_VERSION    0x22490  /* char[32] "Milan_v_3.01.09.11"           */
++
++/* ------------------------------------------------------------------ */
++/* Windows sensor->engine sample block (0x1aeb0 bytes), what            */
++/* EngineAdapterAcceptSampleData consumes. Built by wbdi ConvertFormat  */
++/* (0x1800684f4). Not needed when calling the algorithm directly; here  */
++/* for reference.                                                [V]    */
++/* ------------------------------------------------------------------ */
++#define GX_BLK_SIZE            0x1aeb0
++#define GX_BLK_FLAGS           0x00000  /* u8: bit0 = ?, bit1 = 1, bit3 = study, bit4 = liveness,
++                                           bit6 = preprocess OK. Windows: |= 0x0a        */
++#define GX_BLK_IMGDESC         0x00002  /* 12 bytes = out-desc +0x08..+0x13 (w,h,0,8,1,0)  */
++#define GX_BLK_IMGSIZE         0x00010  /* u32 = out size (5120) (+ seal overhead)        */
++#define GX_BLK_RAWSIZE         0x00014  /* u32 = raw size (10240) (+ seal overhead)       */
++#define GX_BLK_FRAMES          0x00018  /* u8 1, u8 0                                      */
++#define GX_BLK_CHIPID          0x0001c  /* u32                                             */
++#define GX_BLK_QUALITY         0x00020  /* u8                                              */
++#define GX_BLK_COVERAGE        0x00021  /* u8                                              */
++#define GX_BLK_TAG             0x00024  /* "sgmi"                                          */
++#define GX_BLK_RAW             0x00028  /* raw input frame, then the base frame (RAWSIZE each) */
++#define GX_BLK_IMG             0x0ec18  /* 8-bit preprocessed image                        */
++#define GX_BLK_AUX             0x16210  /* first 0x4c90 bytes of the aux buffer            */
++#define GX_BLK_BROKEN_OK       0x1aea0  /* u8 broken-pixel check flag (enroll needs != 0)  */
++#define GX_BLK_BROKEN_A        0x1aea8  /* u32 broken-check value (engine stores, alg ignores) */
++#define GX_BLK_BROKEN_B        0x1aeac  /* u32                                             */
++
++#endif /* GOODIX_ALG_H */
+diff --git c/libfprint/drivers/goodixtls/engine/gx-helper-proto.h w/libfprint/drivers/goodixtls/engine/gx-helper-proto.h
+new file mode 100644
+index 00000000..2081226c
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/engine/gx-helper-proto.h
+@@ -0,0 +1,22 @@
++/* Protocol between libfprint's goodixtls52xd driver and goodix-engine-helper.
++ * See gx-helper.c for the message layout. Shared by both sides. */
++#pragma once
++
++enum {
++    GX_CMD_INIT = 1,
++    GX_CMD_ENROLL_START = 2,
++    GX_CMD_ENROLL_ADD = 3,
++    GX_CMD_ENROLL_FINISH = 4,
++    GX_CMD_IDENTIFY = 5,
++};
++
++enum {
++    GX_ST_OK = 0,
++    GX_ST_ERROR = -1,
++    GX_ST_RETRY_BAD = 1,       /* no usable image: press again */
++    GX_ST_RETRY_COVERAGE = 2,  /* finger not covering the sensor */
++    GX_ST_RETRY_QUALITY = 3,   /* image too poor */
++    GX_ST_RETRY_SIMILAR = 4,   /* enrol: same spot as before, move the finger */
++};
++
++#define GX_FRAME_PIXELS (64 * 80)
+diff --git c/libfprint/drivers/goodixtls/engine/gx-helper.c w/libfprint/drivers/goodixtls/engine/gx-helper.c
+new file mode 100644
+index 00000000..f8f9bfbd
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/engine/gx-helper.c
+@@ -0,0 +1,348 @@
++/* goodix-engine-helper: runs Goodix's fingerprint algorithm (from the
++ * Windows driver's GoodixEngineAdapter.dll, loaded with our own PE loader)
++ * in its own process for libfprint's goodixtls52xd driver.
++ *
++ * Inputs, in $GOODIX_ENGINE_ROOT (default /var/lib/fprint/goodix-engine):
++ *   GoodixEngineAdapter.dll   from this machine's Windows partition
++ *   goodix.dat                this sensor's calibration, same place
++ *
++ * Protocol on stdin/stdout, little-endian:
++ *   request  = u32 cmd, u32 len, payload[len]
++ *   response = i32 status, u32 len, payload[len]
++ * Frames are u16[64*80] in sensor order (64 rows of 80).
++ *
++ *   GX_CMD_INIT          -> status
++ *   GX_CMD_ENROLL_START  u32 samples -> status
++ *   GX_CMD_ENROLL_ADD    u32 n, frames[n] -> status (GX_ST_*), i32 count,
++ *                        quality, coverage, overlap
++ *   GX_CMD_ENROLL_FINISH -> status, packed template
++ *   GX_CMD_IDENTIFY      u32 n, frames[n], u32 ntmpl, {u32 len, bytes}[ntmpl]
++ *                        -> status, i32 index (-1: none), quality, coverage
++ */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "gx-helper-proto.h"
++#include "goodix_alg.h"
++#include "peloader.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/prctl.h>
++#include <unistd.h>
++
++#define F(name) static pfn_##name name
++F(ppp_param_init); F(preprocess_load_calidata); F(preprocess_set_mode); F(preprocessor);
++F(enrolStartEx); F(enrolAddImage); F(enrolDeleteImage); F(enrolGetTemplate); F(enrolFinish);
++F(templateGetPackedSize); F(templatePack); F(templateUnPack); F(templateDelete); F(identifyImage);
++#undef F
++
++static int in_fd = 0, out_fd = 1;
++
++static int read_full(void* buf, size_t n)
++{
++    for (size_t o = 0; o < n;) {
++        ssize_t r = read(in_fd, (char*) buf + o, n - o);
++        if (r == 0) return -1;
++        if (r < 0) { if (errno == EINTR) continue; return -1; }
++        o += (size_t) r;
++    }
++    return 0;
++}
++
++static int write_full(const void* buf, size_t n)
++{
++    for (size_t o = 0; o < n;) {
++        ssize_t r = write(out_fd, (const char*) buf + o, n - o);
++        if (r < 0) { if (errno == EINTR) continue; return -1; }
++        o += (size_t) r;
++    }
++    return 0;
++}
++
++static void reply(int32_t status, const void* payload, uint32_t len)
++{
++    uint32_t hdr[2] = { (uint32_t) status, len };
++    write_full(hdr, sizeof hdr);
++    if (len) write_full(payload, len);
++}
++
++static void die(const char* msg)
++{
++    fprintf(stderr, "goodix-engine-helper: %s\n", msg);
++    exit(1);
++}
++
++static void* need(pe_image* img, const char* n)
++{
++    void* p = pe_export_by_name(img, n);
++    if (!p) { fprintf(stderr, "goodix-engine-helper: missing export %s\n", n); exit(1); }
++    return p;
++}
++
++static const char* root(void)
++{
++    const char* r = getenv("GOODIX_ENGINE_ROOT");
++    return r ? r : "/var/lib/fprint/goodix-engine";
++}
++
++/* goodix.dat: "NLVF", then name[128 UTF-16] | u32 len | u32 crc | data. */
++static uint8_t* dat_record(const uint8_t* d, size_t n, const char* want, uint32_t* len)
++{
++    if (n < 4 || memcmp(d, "NLVF", 4)) return NULL;
++    for (size_t o = 4; o + 136 <= n;) {
++        char name[65] = {0};
++        for (int i = 0; i < 64; i++) name[i] = (char) d[o + 2 * i];
++        uint32_t l;
++        memcpy(&l, d + o + 128, 4);
++        if (o + 136 + l > n) return NULL;
++        if (!strcmp(name, want)) { *len = l; return (uint8_t*) d + o + 136; }
++        o += 136 + l;
++    }
++    return NULL;
++}
++
++static int engine_init(void)
++{
++    static int done;
++    if (done) return 0;
++    char path[4096];
++    snprintf(path, sizeof path, "%s/GoodixEngineAdapter.dll", root());
++    static pe_image img;
++    if (pe_load(&img, path)) return -1;
++    win_thread_init();
++    if (pe_attach(&img)) return -2;
++#define L(name) name = (pfn_##name) need(&img, #name)
++    L(ppp_param_init); L(preprocess_load_calidata); L(preprocess_set_mode); L(preprocessor);
++    L(enrolStartEx); L(enrolAddImage); L(enrolDeleteImage); L(enrolGetTemplate); L(enrolFinish);
++    L(templateGetPackedSize); L(templatePack); L(templateUnPack); L(templateDelete); L(identifyImage);
++#undef L
++    snprintf(path, sizeof path, "%s/goodix.dat", root());
++    FILE* f = fopen(path, "rb");
++    if (!f) return -3;
++    fseek(f, 0, SEEK_END);
++    long n = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    uint8_t* dat = malloc((size_t) n);
++    if (fread(dat, 1, (size_t) n, f) != (size_t) n) { fclose(f); return -3; }
++    fclose(f);
++    uint32_t clen = 0;
++    uint8_t* cali = dat_record(dat, (size_t) n, "CaliData", &clen);
++    if (!cali || clen < GX_CALIDATA_LEN) return -4;
++    if (ppp_param_init(GX_SENSOR_TYPE)) return -5;
++    if (preprocess_load_calidata(cali, clen)) return -6;
++    /* The base frame stored with the calibration is the one Windows uses. */
++    preprocess_set_mode(1);
++    free(dat);
++    done = 1;
++    return 0;
++}
++
++typedef struct {
++    uint8_t img[GX_IMG_BYTES];
++    uint8_t aux[GX_AUX_BYTES];
++    gx_image out;
++    gx_qc qc;
++} sample;
++
++/* Preprocess each frame of a touch and keep the best (Windows uses one
++ * frame per touch). Returns 0 if any frame was usable. */
++static int best_frame(const uint16_t* frames, uint32_t n, int enrolling, sample* best)
++{
++    static sample s;
++    int best_score = -1;
++    for (uint32_t i = 0; i < n; i++) {
++        gx_image in = { .data = (uint8_t*) (frames + (size_t) i * GX_WIDTH * GX_HEIGHT),
++                        .width = GX_WIDTH, .height = GX_HEIGHT, .bits = 16, .channels = 1,
++                        .size = GX_RAW_BYTES, .frames = 1 };
++        memset(&s, 0, sizeof s);
++        s.out = (gx_image) { .data = s.img, .width = GX_WIDTH, .height = GX_HEIGHT,
++                             .bits = 8, .channels = 1, .size = GX_IMG_BYTES, .frames = 1 };
++        int purpose = enrolling;
++        int r = preprocessor(&in, &purpose, s.aux, &s.out, &s.qc, 0, 0);
++        if (r != 0 && r != GX_PP_WARN_7531 && r != GX_PP_WARN_C351) continue;
++        int score = s.qc.quality * s.qc.coverage;
++        if (score > best_score) {
++            best_score = score;
++            *best = s;
++            best->out.data = best->img;
++        }
++    }
++    return best_score < 0 ? -1 : 0;
++}
++
++static gx_enroll_session* session;
++static int similar_in_a_row;
++
++static void cmd_enroll_add(const uint8_t* p, uint32_t len)
++{
++    static sample s;
++    int32_t out[4] = {0};
++    uint32_t n;
++    if (!session || len < 4) { reply(GX_ST_ERROR, out, sizeof out); return; }
++    memcpy(&n, p, 4);
++    if (n == 0 || len < 4 + (uint64_t) n * GX_RAW_BYTES) { reply(GX_ST_ERROR, out, sizeof out); return; }
++    if (best_frame((const uint16_t*) (p + 4), n, 1, &s)) {
++        out[0] = session->count;
++        reply(GX_ST_RETRY_BAD, out, sizeof out);
++        return;
++    }
++    out[1] = s.qc.quality;
++    out[2] = s.qc.coverage;
++    if (s.qc.coverage < GX_WIN_MIN_COVERAGE) {
++        out[0] = session->count;
++        reply(GX_ST_RETRY_COVERAGE, out, sizeof out);
++        return;
++    }
++    if (s.qc.quality < GX_WIN_MIN_QUALITY) {
++        out[0] = session->count;
++        reply(GX_ST_RETRY_QUALITY, out, sizeof out);
++        return;
++    }
++    int r = enrolAddImage(session, &s.out, s.aux, &s.qc);
++    out[3] = session->overlap_tmpl;
++    int status = GX_ST_OK;
++    if (r != 0) {
++        status = GX_ST_RETRY_BAD;
++    } else if (session->count > 1 && similar_in_a_row < 2 &&
++               session->overlap_tmpl > GX_WIN_MAX_OVERLAY &&
++               (session->count < 6 || session->overlap_prev > GX_WIN_MAX_PREOVERLAY)) {
++        /* Same spot as before: roll the sample back and ask the user to
++         * move the finger, as Windows does (early on: any big overlap with
++         * the template; later, when the small sensor is mostly covered,
++         * only if it also repeats the previous touch). After two such
++         * refusals in a row the next touch is taken anyway, so enrolment
++         * can't stall. */
++        enrolDeleteImage(session);
++        status = GX_ST_RETRY_SIMILAR;
++    }
++    similar_in_a_row = status == GX_ST_RETRY_SIMILAR ? similar_in_a_row + 1 : 0;
++    out[0] = session->count;
++    reply(status, out, sizeof out);
++}
++
++static void cmd_enroll_finish(void)
++{
++    if (!session) { reply(GX_ST_ERROR, NULL, 0); return; }
++    gx_template t = NULL;
++    enrolGetTemplate(session, &t);
++    uint32_t n = t ? templateGetPackedSize(t) : 0;
++    uint8_t* buf = n ? malloc(n) : NULL;
++    int r = buf ? templatePack(t, buf) : -1;
++    enrolFinish(session);
++    session = NULL;
++    if (r) { free(buf); reply(GX_ST_ERROR, NULL, 0); return; }
++    reply(GX_ST_OK, buf, n);
++    free(buf);
++}
++
++static void cmd_identify(const uint8_t* p, uint32_t len)
++{
++    static sample s;
++    int32_t out[3] = { -1, 0, 0 };
++    uint32_t n, nt;
++    const uint8_t* end = p + len;
++    if (len < 4) { reply(GX_ST_ERROR, out, sizeof out); return; }
++    memcpy(&n, p, 4);
++    p += 4;
++    if (n == 0 || (uint64_t) (end - p) < (uint64_t) n * GX_RAW_BYTES + 4) { reply(GX_ST_ERROR, out, sizeof out); return; }
++    const uint16_t* frames = (const uint16_t*) p;
++    p += (size_t) n * GX_RAW_BYTES;
++    memcpy(&nt, p, 4);
++    p += 4;
++    if (nt == 0 || nt > 1000) { reply(GX_ST_ERROR, out, sizeof out); return; }
++    gx_template* h = calloc(nt, sizeof *h);
++    uint32_t ok = 0;
++    int bad = 0;
++    for (uint32_t i = 0; i < nt; i++) {
++        uint32_t l;
++        if (end - p < 4) { bad = 1; break; }
++        memcpy(&l, p, 4);
++        p += 4;
++        if ((uint64_t) (end - p) < l) { bad = 1; break; }
++        if (templateUnPack(p, l, NULL, &h[i]) == 0 && h[i]) ok++;
++        p += l;
++    }
++    if (bad || ok == 0) {
++        for (uint32_t i = 0; i < nt; i++) if (h[i]) templateDelete(h[i]);
++        free(h);
++        reply(GX_ST_ERROR, out, sizeof out);
++        return;
++    }
++    if (best_frame(frames, n, 0, &s)) {
++        for (uint32_t i = 0; i < nt; i++) if (h[i]) templateDelete(h[i]);
++        free(h);
++        reply(GX_ST_RETRY_BAD, out, sizeof out);
++        return;
++    }
++    out[1] = s.qc.quality;
++    out[2] = s.qc.coverage;
++    /* Candidates are tried in order; a template that failed to unpack
++     * stays NULL and is passed as a one-element call that cannot match. */
++    int status = GX_ST_OK;
++    for (uint32_t i = 0; i < nt && out[0] < 0; i++) {
++        if (!h[i]) continue;
++        uint32_t res = 0xffffffff;
++        int32_t score = 0;
++        sample q = s;
++        q.out.data = q.img;
++        int r = identifyImage(&q.out, q.aux, &h[i], 1, &res, &score, &q.qc, 0, 0);
++        if (r == (int) GX_ERR_FEATURE) { status = GX_ST_RETRY_BAD; break; }
++        if (r == 0 && (int32_t) res >= 0 && score > 0) out[0] = (int32_t) i;
++    }
++    for (uint32_t i = 0; i < nt; i++) if (h[i]) templateDelete(h[i]);
++    free(h);
++    reply(status, out, sizeof out);
++}
++
++int main(void)
++{
++    win_debug = getenv("GOODIX_ENGINE_DEBUG") != NULL;
++    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++    /* Keep the protocol stream clean whatever the DLL prints. */
++    out_fd = dup(1);
++    if (out_fd < 0 || dup2(2, 1) < 0) die("cannot set up stdout");
++
++    for (;;) {
++        uint32_t hdr[2];
++        if (read_full(hdr, sizeof hdr)) return 0;
++        if (hdr[1] > 64u << 20) die("request too large");
++        uint8_t* p = hdr[1] ? malloc(hdr[1]) : NULL;
++        if (hdr[1] && (!p || read_full(p, hdr[1]))) die("short request");
++        switch (hdr[0]) {
++        case GX_CMD_INIT: {
++            int r = engine_init();
++            if (r) fprintf(stderr, "goodix-engine-helper: init failed (%d) in %s\n", r, root());
++            reply(r ? GX_ST_ERROR : GX_ST_OK, NULL, 0);
++            break;
++        }
++        case GX_CMD_ENROLL_START: {
++            uint32_t samples = GX_WIN_ENROLL_SAMPLES;
++            if (hdr[1] >= 4) memcpy(&samples, p, 4);
++            if (engine_init()) { reply(GX_ST_ERROR, NULL, 0); break; }
++            if (session) { enrolFinish(session); session = NULL; }
++            similar_in_a_row = 0;
++            uint32_t maxt = GX_WIN_MAX_TEMPLATES;
++            if (samples > maxt) samples = maxt;
++            session = enrolStartEx(&maxt, 0, (int) samples, 0, 0);
++            reply(session ? GX_ST_OK : GX_ST_ERROR, NULL, 0);
++            break;
++        }
++        case GX_CMD_ENROLL_ADD:
++            cmd_enroll_add(p, hdr[1]);
++            break;
++        case GX_CMD_ENROLL_FINISH:
++            cmd_enroll_finish();
++            break;
++        case GX_CMD_IDENTIFY:
++            if (engine_init()) { int32_t o[3] = { -1, 0, 0 }; reply(GX_ST_ERROR, o, sizeof o); break; }
++            cmd_identify(p, hdr[1]);
++            break;
++        default:
++            reply(GX_ST_ERROR, NULL, 0);
++        }
++        free(p);
++    }
++}
+diff --git c/libfprint/drivers/goodixtls/engine/peloader.c w/libfprint/drivers/goodixtls/engine/peloader.c
+new file mode 100644
+index 00000000..61742570
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/engine/peloader.c
+@@ -0,0 +1,369 @@
++/* Minimal PE32+ loader. See peloader.h. */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "peloader.h"
++
++#include <asm/prctl.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++int win_debug;
++pe_image* win_main_image;
++
++void win_log(const char* fmt, ...)
++{
++    if (!win_debug)
++        return;
++    va_list ap;
++    va_start(ap, fmt);
++    fputs("[engine] ", stderr);
++    vfprintf(stderr, fmt, ap);
++    fputc('\n', stderr);
++    va_end(ap);
++}
++
++/* ---- PE structures (only the fields we use) ---------------------------- */
++
++#pragma pack(push, 1)
++typedef struct {
++    uint32_t VirtualAddress, Size;
++} DataDir;
++typedef struct {
++    uint32_t Signature;
++    uint16_t Machine, NumberOfSections;
++    uint32_t TimeDateStamp, PointerToSymbolTable, NumberOfSymbols;
++    uint16_t SizeOfOptionalHeader, Characteristics;
++    /* optional header (PE32+) */
++    uint16_t Magic;
++    uint8_t MajorLinker, MinorLinker;
++    uint32_t SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData;
++    uint32_t AddressOfEntryPoint, BaseOfCode;
++    uint64_t ImageBase;
++    uint32_t SectionAlignment, FileAlignment;
++    uint16_t v[6];
++    uint32_t Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum;
++    uint16_t Subsystem, DllCharacteristics;
++    uint64_t StackReserve, StackCommit, HeapReserve, HeapCommit;
++    uint32_t LoaderFlags, NumberOfRvaAndSizes;
++    DataDir dir[16];
++} NtHeaders;
++typedef struct {
++    char Name[8];
++    uint32_t VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData;
++    uint32_t r[3];
++    uint32_t Characteristics;
++} Section;
++typedef struct {
++    uint32_t OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk;
++} ImportDesc;
++typedef struct {
++    uint32_t Characteristics, TimeDateStamp;
++    uint16_t Major, Minor;
++    uint32_t Name, Base, NumberOfFunctions, NumberOfNames;
++    uint32_t AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals;
++} ExportDir;
++typedef struct {
++    uint64_t StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, AddressOfCallBacks;
++    uint32_t SizeOfZeroFill, Characteristics;
++} TlsDir;
++#pragma pack(pop)
++
++enum { DIR_EXPORT = 0, DIR_IMPORT = 1, DIR_BASERELOC = 5, DIR_TLS = 9 };
++
++/* ---- traps for functions we don't provide ------------------------------ */
++
++__attribute__((noreturn, used)) static void win_unimplemented(const char* name)
++{
++    fprintf(stderr, "goodix-engine: the DLL called %s, which isn't implemented\n", name);
++    abort();
++}
++
++/* Entered from a thunk with the function's name in r10. */
++__attribute__((naked)) static void unimplemented_trampoline(void)
++{
++    __asm__("mov %r10, %rdi\n"
++            "and $-16, %rsp\n"
++            "call win_unimplemented\n");
++}
++
++/* Memory is never writable and executable at once, nor made executable
++ * after being written (so it runs under systemd's MemoryDenyWriteExecute,
++ * as fprintd uses): the image and the trap thunks are built in ordinary
++ * memory, written to a memfd, and mapped from it with final permissions. */
++#define THUNK_AREA 65536
++static uint8_t* thunk_area;   /* reserved, final address */
++static uint8_t thunk_stage[THUNK_AREA];
++static size_t thunk_used;
++
++static void* make_trap(const char* name)
++{
++    if (!thunk_area) {
++        thunk_area = mmap(NULL, THUNK_AREA, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (thunk_area == MAP_FAILED)
++            abort();
++    }
++    if (thunk_used + 32 > THUNK_AREA)
++        abort();
++    uint8_t* t = thunk_stage + thunk_used;
++    void* final = thunk_area + thunk_used;
++    thunk_used += 32;
++    uint64_t n = (uint64_t) strdup(name), f = (uint64_t) unimplemented_trampoline;
++    t[0] = 0x49; t[1] = 0xBA; memcpy(t + 2, &n, 8);   /* movabs r10, name */
++    t[10] = 0x49; t[11] = 0xBB; memcpy(t + 12, &f, 8); /* movabs r11, trap */
++    t[20] = 0x41; t[21] = 0xFF; t[22] = 0xE3;          /* jmp r11 */
++    return final;
++}
++
++/* Copy @len staged bytes into a memfd and map them at @at: the code
++ * ranges [exec_off, exec_off + exec_len) read+execute, the rest read+write. */
++static int map_from_memfd(uint8_t* at, const uint8_t* staged, size_t len,
++                          const size_t* exec_off, const size_t* exec_len, int n_exec)
++{
++    int fd = memfd_create("goodix-engine", MFD_CLOEXEC);
++    if (fd < 0)
++        return -1;
++    for (size_t o = 0; o < len;) {
++        ssize_t w = write(fd, staged + o, len - o);
++        if (w <= 0) { close(fd); return -1; }
++        o += (size_t) w;
++    }
++    if (mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
++        close(fd);
++        return -1;
++    }
++    for (int i = 0; i < n_exec; i++)
++        if (mmap(at + exec_off[i], exec_len[i], PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
++                 fd, (off_t) exec_off[i]) == MAP_FAILED) {
++            close(fd);
++            return -1;
++        }
++    close(fd);
++    return 0;
++}
++
++static void* lookup_import(const char* dll, const char* name)
++{
++    for (pe_export* e = winapi_table; e->name; e++) {
++        if (strcmp(e->name, name))
++            continue;
++        if (e->dll && strcasecmp(e->dll, dll))
++            continue;
++        return e->fn;
++    }
++    return NULL;
++}
++
++/* ---- loading ------------------------------------------------------------ */
++
++int pe_load(pe_image* img, const char* path)
++{
++    memset(img, 0, sizeof *img);
++    FILE* f = fopen(path, "rb");
++    if (!f)
++        return -1;
++    struct stat st;
++    fstat(fileno(f), &st);
++    uint8_t* file = malloc(st.st_size);
++    if (fread(file, 1, st.st_size, f) != (size_t) st.st_size) {
++        fclose(f);
++        return -1;
++    }
++    fclose(f);
++
++    if (file[0] != 'M' || file[1] != 'Z')
++        return -2;
++    NtHeaders* nt = (NtHeaders*) (file + *(uint32_t*) (file + 0x3c));
++    if (nt->Signature != 0x4550 || nt->Magic != 0x20b || nt->Machine != 0x8664)
++        return -2;
++
++    /* Reserve the final address (the preferred base if we can: fewer
++     * relocations), then build the image in a staging copy. */
++    long pgsz = sysconf(_SC_PAGESIZE);
++    size_t size = (nt->SizeOfImage + pgsz - 1) & ~(size_t) (pgsz - 1);
++    uint8_t* final = mmap((void*) nt->ImageBase, size, PROT_NONE,
++                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++    if (final == MAP_FAILED)
++        final = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (final == MAP_FAILED)
++        return -3;
++    uint8_t* base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (base == MAP_FAILED)
++        return -3;
++    memcpy(base, file, nt->SizeOfHeaders);
++    Section* sec = (Section*) ((uint8_t*) &nt->Magic + nt->SizeOfOptionalHeader);
++    for (int i = 0; i < nt->NumberOfSections; i++) {
++        size_t n = sec[i].SizeOfRawData < sec[i].VirtualSize || !sec[i].VirtualSize
++                       ? sec[i].SizeOfRawData : sec[i].VirtualSize;
++        memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
++    }
++    nt = (NtHeaders*) (base + *(uint32_t*) (base + 0x3c));
++
++    /* Base relocations, for the final address. */
++    int64_t delta = (int64_t) (final - (uint8_t*) nt->ImageBase);
++    if (delta && nt->dir[DIR_BASERELOC].Size) {
++        uint8_t* p = base + nt->dir[DIR_BASERELOC].VirtualAddress;
++        uint8_t* end = p + nt->dir[DIR_BASERELOC].Size;
++        while (p < end) {
++            uint32_t page = *(uint32_t*) p, bsize = *(uint32_t*) (p + 4);
++            if (!bsize)
++                break;
++            for (uint16_t* e = (uint16_t*) (p + 8); (uint8_t*) e < p + bsize; e++) {
++                int type = *e >> 12, off = *e & 0xfff;
++                if (type == 10) /* IMAGE_REL_BASED_DIR64 */
++                    *(uint64_t*) (base + page + off) += delta;
++                else if (type != 0)
++                    fprintf(stderr, "goodix-engine: relocation type %d unsupported\n", type);
++            }
++            p += bsize;
++        }
++    }
++    nt->ImageBase = (uint64_t) final;
++
++    /* Imports. */
++    int missing = 0;
++    for (ImportDesc* d = (ImportDesc*) (base + nt->dir[DIR_IMPORT].VirtualAddress);
++         nt->dir[DIR_IMPORT].Size && d->Name; d++) {
++        const char* dll = (const char*) base + d->Name;
++        uint64_t* names = (uint64_t*) (base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
++        uint64_t* iat = (uint64_t*) (base + d->FirstThunk);
++        for (; *names; names++, iat++) {
++            if (*names >> 63) {
++                win_log("import by ordinal from %s left as a trap", dll);
++                *iat = (uint64_t) make_trap("<ordinal>");
++                continue;
++            }
++            const char* name = (const char*) base + (uint32_t) *names + 2;
++            void* fn = lookup_import(dll, name);
++            if (!fn) {
++                win_log("unresolved import %s!%s", dll, name);
++                missing++;
++                fn = make_trap(name);
++            }
++            *iat = (uint64_t) fn;
++        }
++    }
++    win_log("loaded at %p, %d imports left as traps", (void*) final, missing);
++
++    /* Map the staged image at its final address: code sections read+execute,
++     * everything else read+write. */
++    Section* fsec = (Section*) ((uint8_t*) &nt->Magic + nt->SizeOfOptionalHeader);
++    size_t exec_off[16], exec_len[16];
++    int n_exec = 0;
++    for (int i = 0; i < nt->NumberOfSections && n_exec < 16; i++)
++        if (fsec[i].Characteristics & 0x20000000) { /* IMAGE_SCN_MEM_EXECUTE */
++            size_t vs = fsec[i].VirtualSize ? fsec[i].VirtualSize : fsec[i].SizeOfRawData;
++            exec_off[n_exec] = fsec[i].VirtualAddress;
++            exec_len[n_exec] = (vs + pgsz - 1) & ~(size_t) (pgsz - 1);
++            n_exec++;
++        }
++    if (map_from_memfd(final, base, size, exec_off, exec_len, n_exec))
++        return -4;
++    munmap(base, size);
++    base = final;
++    nt = (NtHeaders*) (base + *(uint32_t*) (base + 0x3c));
++    if (thunk_used) {
++        size_t off0 = 0, len = THUNK_AREA;
++        if (map_from_memfd(thunk_area, thunk_stage, THUNK_AREA, &off0, &len, 1))
++            return -4;
++    }
++
++    /* Static TLS. */
++    if (nt->dir[DIR_TLS].Size) {
++        TlsDir* t = (TlsDir*) (base + nt->dir[DIR_TLS].VirtualAddress);
++        img->tls_start = (uint8_t*) t->StartAddressOfRawData;
++        img->tls_size = t->EndAddressOfRawData - t->StartAddressOfRawData;
++        img->tls_zero = t->SizeOfZeroFill;
++        img->tls_index = (uint32_t*) t->AddressOfIndex;
++        *img->tls_index = 0;
++        if (t->AddressOfCallBacks && *(uint64_t*) t->AddressOfCallBacks)
++            win_log("TLS callbacks present (not run)");
++    }
++
++    img->base = base;
++    img->size = size;
++    img->entry_rva = nt->AddressOfEntryPoint;
++    free(file);
++    win_main_image = img;
++    return 0;
++}
++
++void* pe_export_by_name(pe_image* img, const char* name)
++{
++    NtHeaders* nt = (NtHeaders*) (img->base + *(uint32_t*) (img->base + 0x3c));
++    if (!nt->dir[DIR_EXPORT].Size)
++        return NULL;
++    ExportDir* ed = (ExportDir*) (img->base + nt->dir[DIR_EXPORT].VirtualAddress);
++    uint32_t* names = (uint32_t*) (img->base + ed->AddressOfNames);
++    uint16_t* ords = (uint16_t*) (img->base + ed->AddressOfNameOrdinals);
++    uint32_t* funcs = (uint32_t*) (img->base + ed->AddressOfFunctions);
++    for (uint32_t i = 0; i < ed->NumberOfNames; i++)
++        if (!strcmp((char*) img->base + names[i], name))
++            return img->base + funcs[ords[i]];
++    return NULL;
++}
++
++/* ---- per-thread Windows environment ------------------------------------ */
++
++static uint8_t* fake_peb;
++static __thread uint8_t* my_teb;
++
++void win_thread_init(void)
++{
++    if (my_teb)
++        return;
++    if (!fake_peb) {
++        fake_peb = calloc(1, 0x1000);
++        if (win_main_image)
++            *(void**) (fake_peb + 0x10) = win_main_image->base; /* ImageBaseAddress */
++        *(void**) (fake_peb + 0x30) = (void*) 1;                /* ProcessHeap */
++    }
++    uint8_t* teb = calloc(1, 0x2000);
++    pthread_attr_t a;
++    void* stack_lo = NULL;
++    size_t stack_sz = 0;
++    if (!pthread_getattr_np(pthread_self(), &a)) {
++        pthread_attr_getstack(&a, &stack_lo, &stack_sz);
++        pthread_attr_destroy(&a);
++    }
++    *(void**) (teb + 0x08) = (uint8_t*) stack_lo + stack_sz; /* StackBase */
++    *(void**) (teb + 0x10) = stack_lo;                       /* StackLimit */
++    *(void**) (teb + 0x30) = teb;                            /* Self */
++    *(uint64_t*) (teb + 0x40) = getpid();
++    *(uint64_t*) (teb + 0x48) = gettid();
++    *(void**) (teb + 0x60) = fake_peb;
++    /* ThreadLocalStoragePointer: slot 0 is this DLL's static TLS block. */
++    void** slots = calloc(64, sizeof(void*));
++    pe_image* img = win_main_image;
++    if (img && img->tls_start) {
++        uint8_t* blk = calloc(1, img->tls_size + img->tls_zero + 16);
++        memcpy(blk, img->tls_start, img->tls_size);
++        slots[*img->tls_index] = blk;
++    }
++    *(void***) (teb + 0x58) = slots;
++    if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb)) {
++        perror("arch_prctl(ARCH_SET_GS)");
++        abort();
++    }
++    my_teb = teb;
++}
++
++/* ---- DllMain ------------------------------------------------------------ */
++
++typedef int WINAPI (*DllMainFn)(void* hinst, uint32_t reason, void* reserved);
++
++int pe_attach(pe_image* img)
++{
++    win_thread_init();
++    DllMainFn entry = (DllMainFn) (img->base + img->entry_rva);
++    int r = entry(img->base, 1 /* DLL_PROCESS_ATTACH */, NULL);
++    win_log("DllMain(PROCESS_ATTACH) = %d", r);
++    return r ? 0 : -1;
++}
+diff --git c/libfprint/drivers/goodixtls/engine/peloader.h w/libfprint/drivers/goodixtls/engine/peloader.h
+new file mode 100644
+index 00000000..eb33a287
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/engine/peloader.h
+@@ -0,0 +1,45 @@
++/* Minimal PE32+ loader: maps a Windows x64 DLL into a Linux process and
++ * resolves its imports against our own implementations (winapi.c). No Wine.
++ * Only what one self-contained DLL needs: sections, base relocations,
++ * imports by name, static TLS, a fake TEB/PEB reached through %gs. */
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++#define WINAPI __attribute__((ms_abi))
++
++typedef struct {
++    uint8_t* base;
++    size_t size;
++    uint32_t entry_rva;
++    /* static TLS template */
++    uint8_t* tls_start;
++    size_t tls_size;
++    size_t tls_zero;
++    uint32_t* tls_index;
++} pe_image;
++
++/* One entry per Windows function we provide. dll may be NULL (any). */
++typedef struct {
++    const char* dll;
++    const char* name;
++    void* fn;
++} pe_export;
++
++extern pe_export winapi_table[];
++
++/* Load and relocate. Unresolved imports are bound to a trap that reports
++ * the function's name and aborts if it's ever called. */
++int pe_load(pe_image* img, const char* path);
++/* Run the DLL's entry point (DllMain, DLL_PROCESS_ATTACH). */
++int pe_attach(pe_image* img);
++void* pe_export_by_name(pe_image* img, const char* name);
++
++/* Per-thread Windows environment. Must run on every thread before it
++ * calls into the DLL. Idempotent. */
++void win_thread_init(void);
++extern pe_image* win_main_image;
++
++/* Logging (GOODIX_ENGINE_DEBUG=1 for chatter). */
++extern int win_debug;
++void win_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+diff --git c/libfprint/drivers/goodixtls/engine/winapi.c w/libfprint/drivers/goodixtls/engine/winapi.c
+new file mode 100644
+index 00000000..55411d41
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/engine/winapi.c
+@@ -0,0 +1,1011 @@
++/* The Windows functions GoodixEngineAdapter.dll imports, implemented on
++ * Linux with the Windows x64 calling convention. Everything the engine does
++ * with files is confined to a data directory (GOODIX_ENGINE_ROOT, default
++ * /var/lib/fprint/goodix-engine); the registry, COM, ETW, power
++ * notifications and crash dumps are answered as "not available". */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "peloader.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/random.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++typedef uint16_t WCHAR;
++typedef uint32_t DWORD;
++typedef int32_t BOOL;
++typedef void* HANDLE;
++#define INVALID_HANDLE_VALUE ((HANDLE) (intptr_t) -1)
++#define ERROR_FILE_NOT_FOUND 2
++#define ERROR_NOT_SUPPORTED 50
++#define S_OK 0
++#define E_NOTIMPL ((int32_t) 0x80004001)
++
++static __thread DWORD last_error;
++
++/* ---- helpers ------------------------------------------------------------ */
++
++static size_t wlen(const WCHAR* s)
++{
++    size_t n = 0;
++    while (s && s[n])
++        n++;
++    return n;
++}
++
++/* UTF-16 (ASCII range is all the engine uses) -> malloc'd UTF-8. */
++static char* w2a(const WCHAR* s)
++{
++    size_t n = wlen(s);
++    char* o = malloc(n + 1);
++    for (size_t i = 0; i < n; i++)
++        o[i] = s[i] < 128 ? (char) s[i] : '?';
++    o[n] = 0;
++    return o;
++}
++
++static const char* engine_root(void)
++{
++    const char* r = getenv("GOODIX_ENGINE_ROOT");
++    return r ? r : "/var/lib/fprint/goodix-engine";
++}
++
++/* "C:\ProgramData\Goodix\x.dat" -> "<root>/ProgramData/Goodix/x.dat". */
++static char* map_path(const char* win)
++{
++    const char* p = win;
++    if (isalpha((unsigned char) p[0]) && p[1] == ':')
++        p += 2;
++    while (*p == '\\' || *p == '/')
++        p++;
++    char* o;
++    if (asprintf(&o, "%s/%s", engine_root(), p) < 0)
++        return NULL;
++    for (char* c = o; *c; c++)
++        if (*c == '\\')
++            *c = '/';
++    return o;
++}
++
++static void mkdirs_for(const char* path)
++{
++    char* d = strdup(path);
++    for (char* c = d + 1; *c; c++)
++        if (*c == '/') {
++            *c = 0;
++            mkdir(d, 0700);
++            *c = '/';
++        }
++    free(d);
++}
++
++/* ---- printf with a Windows va_list -------------------------------------- */
++
++/* Formats like the MSVC CRT for the conversions the engine uses. Wide
++ * output is produced by formatting narrow and widening. */
++static int ms_vformat(char* out, size_t cap, const char* fmt, __builtin_ms_va_list ap, int wide_fmt)
++{
++    size_t o = 0;
++#define PUT(ch) do { char c_ = (ch); if (o + 1 < cap) out[o] = c_; o++; } while (0)
++    for (const char* p = fmt; *p;) {
++        if (*p != '%') {
++            PUT(*p++);
++            continue;
++        }
++        p++;
++        if (*p == '%') {
++            PUT('%');
++            p++;
++            continue;
++        }
++        char spec[32] = "%";
++        size_t sl = 1;
++        while (*p && strchr("-+ #0", *p) && sl < 20)
++            spec[sl++] = *p++;
++        if (*p == '*') {
++            sl += snprintf(spec + sl, sizeof spec - sl, "%d", __builtin_va_arg(ap, int));
++            p++;
++        }
++        while (isdigit((unsigned char) *p) && sl < 24)
++            spec[sl++] = *p++;
++        if (*p == '.') {
++            spec[sl++] = *p++;
++            if (*p == '*') {
++                sl += snprintf(spec + sl, sizeof spec - sl, "%d", __builtin_va_arg(ap, int));
++                p++;
++            }
++            while (isdigit((unsigned char) *p) && sl < 28)
++                spec[sl++] = *p++;
++        }
++        int lng = 0, wide_arg = 0;
++        for (;;) {
++            if (*p == 'l') { lng++; p++; wide_arg = lng == 1; }
++            else if (*p == 'h') { p++; }
++            else if (*p == 'z' || *p == 'j' || *p == 't') { lng = 2; p++; }
++            else if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { lng = 2; p += 3; }
++            else if (p[0] == 'I' && p[1] == '3' && p[2] == '2') { lng = 0; p += 3; }
++            else if (*p == 'I') { lng = 2; p++; }
++            else break;
++        }
++        char conv = *p ? *p++ : 0;
++        char buf[512];
++        int n = 0;
++        switch (conv) {
++        case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': {
++            spec[sl++] = 'l'; spec[sl++] = 'l'; spec[sl++] = conv; spec[sl] = 0;
++            long long v;
++            if (lng >= 2) v = __builtin_va_arg(ap, long long);
++            else if (conv == 'd' || conv == 'i') v = __builtin_va_arg(ap, int);
++            else v = __builtin_va_arg(ap, unsigned int);
++            n = snprintf(buf, sizeof buf, spec, v);
++            break;
++        }
++        case 'p':
++            n = snprintf(buf, sizeof buf, "%016llX", (unsigned long long) __builtin_va_arg(ap, void*));
++            break;
++        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
++            spec[sl++] = conv; spec[sl] = 0;
++            n = snprintf(buf, sizeof buf, spec, __builtin_va_arg(ap, double));
++            break;
++        case 'c': case 'C': {
++            int c = __builtin_va_arg(ap, int);
++            buf[0] = (char) c; n = 1;
++            break;
++        }
++        case 's': case 'S': {
++            /* In a wide format %s is wide; %S flips it. %ls/%hs explicit. */
++            int is_wide = (wide_fmt ? conv == 's' : conv == 'S') || wide_arg;
++            void* s = __builtin_va_arg(ap, void*);
++            char* tmp = NULL;
++            const char* str = !s ? "(null)" : is_wide ? (tmp = w2a(s)) : (const char*) s;
++            spec[sl++] = 's'; spec[sl] = 0;
++            n = snprintf(buf, sizeof buf, spec, str);
++            free(tmp);
++            break;
++        }
++        default:
++            n = snprintf(buf, sizeof buf, "%%%c", conv);
++        }
++        for (int i = 0; i < n && i < (int) sizeof buf - 1; i++)
++            PUT(buf[i]);
++    }
++    if (cap)
++        out[o < cap ? o : cap - 1] = 0;
++#undef PUT
++    return (int) o;
++}
++
++/* Wide format strings: narrow the format, format, widen the result. */
++static int ms_vformat_w(WCHAR* out, size_t cap, const WCHAR* wfmt, __builtin_ms_va_list ap)
++{
++    char* fmt = w2a(wfmt);
++    char tmp[4096];
++    int n = ms_vformat(tmp, sizeof tmp, fmt, ap, 1);
++    free(fmt);
++    size_t i = 0;
++    for (; out && i + 1 < cap && tmp[i]; i++)
++        out[i] = (unsigned char) tmp[i];
++    if (out && cap)
++        out[i] = 0;
++    return n;
++}
++
++/* ---- CRT: stdio --------------------------------------------------------- */
++
++/* The engine's FILE* values are real glibc FILE*s, except the three
++ * standard streams from __acrt_iob_func. */
++static FILE* fix_stream(void* f)
++{
++    if ((uintptr_t) f == 1) return stdin;
++    if ((uintptr_t) f == 2) return stdout;
++    if ((uintptr_t) f == 3) return stderr;
++    return f;
++}
++
++static WINAPI void* w___acrt_iob_func(unsigned i) { return (void*) (uintptr_t) (i + 1); }
++
++static WINAPI int w___stdio_common_vsprintf(uint64_t opt, char* buf, size_t n, const char* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    (void) opt; (void) loc;
++    int r = ms_vformat(buf, buf ? n : 0, fmt, ap, 0);
++    static int calls;
++    if (win_debug && calls++ < 20)
++        win_log("vsprintf(opt=%llx, buf=%p, n=%zu, \"%.80s\") = %d", (unsigned long long) opt, buf, n, fmt, r);
++    return (buf && (size_t) r >= n) ? -1 : r;
++}
++static WINAPI int w___stdio_common_vsprintf_s(uint64_t opt, char* buf, size_t n, const char* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    return w___stdio_common_vsprintf(opt, buf, n, fmt, loc, ap);
++}
++static WINAPI int w___stdio_common_vsnprintf_s(uint64_t opt, char* buf, size_t n, size_t max, const char* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    (void) opt; (void) loc;
++    size_t cap = max < n ? max + 1 : n;
++    int r = ms_vformat(buf, cap, fmt, ap, 0);
++    return (size_t) r >= cap ? -1 : r;
++}
++static WINAPI int w___stdio_common_vswprintf(uint64_t opt, WCHAR* buf, size_t n, const WCHAR* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    (void) opt; (void) loc;
++    return ms_vformat_w(buf, n, fmt, ap);
++}
++static WINAPI int w___stdio_common_vswprintf_s(uint64_t opt, WCHAR* buf, size_t n, const WCHAR* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    return w___stdio_common_vswprintf(opt, buf, n, fmt, loc, ap);
++}
++static WINAPI int w___stdio_common_vfprintf(uint64_t opt, void* f, const char* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    (void) opt; (void) loc;
++    char tmp[4096];
++    int n = ms_vformat(tmp, sizeof tmp, fmt, ap, 0);
++    FILE* s = fix_stream(f);
++    if (s == stdout || s == stderr) {
++        if (win_debug) fputs(tmp, stderr);
++    } else {
++        fputs(tmp, s);
++    }
++    return n;
++}
++static WINAPI int w___stdio_common_vfwprintf(uint64_t opt, void* f, const WCHAR* fmt, void* loc, __builtin_ms_va_list ap)
++{
++    (void) opt; (void) loc;
++    WCHAR tmp[4096];
++    int n = ms_vformat_w(tmp, 4096, fmt, ap);
++    char* a = w2a(tmp);
++    FILE* s = fix_stream(f);
++    if (s == stdout || s == stderr) {
++        if (win_debug) fputs(a, stderr);
++    } else {
++        fputs(a, s);
++    }
++    free(a);
++    return n;
++}
++
++static FILE* open_mapped(const char* winpath, const char* mode)
++{
++    char* p = map_path(winpath);
++    char m[8] = {0};
++    for (size_t i = 0, j = 0; mode[i] && j < 6; i++)
++        if (strchr("rwab+", mode[i]))
++            m[j++] = mode[i];
++    if (strchr(m, 'w') || strchr(m, 'a'))
++        mkdirs_for(p);
++    FILE* f = fopen(p, m);
++    win_log("fopen(%s, %s) -> %s%s", winpath, mode, p, f ? "" : " (failed)");
++    free(p);
++    return f;
++}
++static WINAPI void* w__wfopen(const WCHAR* path, const WCHAR* mode)
++{
++    char *p = w2a(path), *m = w2a(mode);
++    FILE* f = open_mapped(p, m);
++    free(p); free(m);
++    return f;
++}
++static WINAPI int w__wfopen_s(void** out, const WCHAR* path, const WCHAR* mode)
++{
++    *out = w__wfopen(path, mode);
++    return *out ? 0 : ENOENT;
++}
++static WINAPI void* w__wfsopen(const WCHAR* path, const WCHAR* mode, int sh)
++{
++    (void) sh;
++    return w__wfopen(path, mode);
++}
++static WINAPI int w_fopen_s(void** out, const char* path, const char* mode)
++{
++    *out = open_mapped(path, mode);
++    return *out ? 0 : ENOENT;
++}
++static WINAPI int w_fclose(void* f) { FILE* s = fix_stream(f); return (s == stdout || s == stderr || s == stdin) ? 0 : fclose(s); }
++static WINAPI int w_fflush(void* f) { return f ? fflush(fix_stream(f)) : fflush(NULL); }
++static WINAPI size_t w_fread(void* b, size_t s, size_t n, void* f) { return fread(b, s, n, fix_stream(f)); }
++static WINAPI size_t w_fread_s(void* b, size_t bs, size_t s, size_t n, void* f)
++{
++    if (s && n > bs / s) n = bs / s;
++    return fread(b, s, n, fix_stream(f));
++}
++static WINAPI size_t w_fwrite(const void* b, size_t s, size_t n, void* f)
++{
++    FILE* st = fix_stream(f);
++    if (st == stdout || st == stderr) {
++        if (win_debug) fwrite(b, s, n, stderr);
++        return n;
++    }
++    return fwrite(b, s, n, st);
++}
++static WINAPI int w_fputs(const char* s, void* f) { return w_fwrite(s, 1, strlen(s), f) ? 0 : -1; }
++static WINAPI int w_putchar(int c) { if (win_debug) fputc(c, stderr); return c; }
++static WINAPI int w_getchar(void) { return -1; }
++static WINAPI long w_ftell(void* f) { return ftell(fix_stream(f)); }
++static WINAPI int64_t w__ftelli64(void* f) { return ftello(fix_stream(f)); }
++static WINAPI int w_fseek(void* f, long o, int w) { return fseek(fix_stream(f), o, w); }
++
++/* ---- CRT: filesystem ---------------------------------------------------- */
++
++static WINAPI int w__waccess(const WCHAR* path, int mode)
++{
++    char *a = w2a(path), *p = map_path(a);
++    int r = access(p, mode & 6);
++    win_log("access(%s) = %d", a, r);
++    free(a); free(p);
++    return r;
++}
++static WINAPI int w__waccess_s(const WCHAR* path, int mode) { return w__waccess(path, mode) ? ENOENT : 0; }
++static WINAPI int w__access_s(const char* path, int mode)
++{
++    char* p = map_path(path);
++    int r = access(p, mode & 6);
++    free(p);
++    return r ? ENOENT : 0;
++}
++static WINAPI int w__wmkdir(const WCHAR* path)
++{
++    char *a = w2a(path), *p = map_path(a);
++    mkdirs_for(p);
++    int r = mkdir(p, 0700);
++    free(a); free(p);
++    return r && errno != EEXIST ? -1 : 0;
++}
++static WINAPI int w__wremove(const WCHAR* path)
++{
++    char *a = w2a(path), *p = map_path(a);
++    int r = remove(p);
++    free(a); free(p);
++    return r;
++}
++static WINAPI int w__wrename(const WCHAR* from, const WCHAR* to)
++{
++    char *a = w2a(from), *b = w2a(to), *p = map_path(a), *q = map_path(b);
++    int r = rename(p, q);
++    free(a); free(b); free(p); free(q);
++    return r;
++}
++
++/* ---- CRT: strings, memory, math, time, misc ----------------------------- */
++
++static WINAPI void* w_malloc(size_t n) { return malloc(n); }
++static WINAPI void* w_calloc(size_t a, size_t b) { return calloc(a, b); }
++static WINAPI void* w_realloc(void* p, size_t n) { return realloc(p, n); }
++static WINAPI void w_free(void* p) { free(p); }
++static WINAPI void* w_memset(void* p, int c, size_t n) { return memset(p, c, n); }
++static WINAPI size_t w_strlen(const char* s) { return strlen(s); }
++static WINAPI int w_strcmp(const char* a, const char* b) { return strcmp(a, b); }
++static WINAPI int w_strncmp(const char* a, const char* b, size_t n) { return strncmp(a, b, n); }
++static WINAPI int w__stricmp(const char* a, const char* b) { return strcasecmp(a, b); }
++static WINAPI int w_strcpy_s(char* d, size_t n, const char* s)
++{
++    size_t l = strlen(s);
++    if (!d || l >= n) { if (d && n) d[0] = 0; return ERANGE; }
++    memcpy(d, s, l + 1);
++    return 0;
++}
++static WINAPI char* w_strtok_s(char* s, const char* delim, char** ctx) { return strtok_r(s, delim, ctx); }
++static WINAPI long w_atol(const char* s) { return atol(s); }
++static WINAPI int w_abs(int x) { return abs(x); }
++static WINAPI double w_fabs(double x) { return fabs(x); }
++static WINAPI int w__isnan(double x) { return isnan(x); }
++static WINAPI int w__finite(double x) { return isfinite(x); }
++
++static WINAPI size_t w_wcslen(const WCHAR* s) { return wlen(s); }
++static WINAPI WCHAR* w_wcscpy(WCHAR* d, const WCHAR* s) { memmove(d, s, (wlen(s) + 1) * 2); return d; }
++static WINAPI int w_wcscpy_s(WCHAR* d, size_t n, const WCHAR* s)
++{
++    size_t l = wlen(s);
++    if (!d || l >= n) { if (d && n) d[0] = 0; return ERANGE; }
++    memmove(d, s, (l + 1) * 2);
++    return 0;
++}
++static WINAPI int w_wcsncpy_s(WCHAR* d, size_t n, const WCHAR* s, size_t cnt)
++{
++    size_t l = wlen(s);
++    if (cnt != (size_t) -1 && l > cnt) l = cnt;
++    if (!d || l >= n) { if (d && n) d[0] = 0; return ERANGE; }
++    memmove(d, s, l * 2);
++    d[l] = 0;
++    return 0;
++}
++static WINAPI int w_wmemcpy_s(WCHAR* d, size_t n, const WCHAR* s, size_t cnt)
++{
++    if (cnt > n) return ERANGE;
++    memmove(d, s, cnt * 2);
++    return 0;
++}
++static WINAPI int w__wcsicmp(const WCHAR* a, const WCHAR* b)
++{
++    for (;; a++, b++) {
++        int x = *a < 128 ? tolower(*a) : *a, y = *b < 128 ? tolower(*b) : *b;
++        if (x != y || !x) return x - y;
++    }
++}
++
++typedef int WINAPI (*ms_cmp)(const void*, const void*);
++static WINAPI void w_qsort(void* base, size_t n, size_t sz, ms_cmp cmp)
++{
++    /* insertion sort for small n, heap-free shell sort otherwise */
++    char* b = base;
++    char* tmp = malloc(sz);
++    for (size_t gap = n / 2; gap > 0; gap /= 2)
++        for (size_t i = gap; i < n; i++) {
++            memcpy(tmp, b + i * sz, sz);
++            size_t j = i;
++            while (j >= gap && cmp(b + (j - gap) * sz, tmp) > 0) {
++                memcpy(b + j * sz, b + (j - gap) * sz, sz);
++                j -= gap;
++            }
++            memcpy(b + j * sz, tmp, sz);
++        }
++    free(tmp);
++}
++
++static WINAPI int64_t w__time64(int64_t* t) { int64_t v = time(NULL); if (t) *t = v; return v; }
++static WINAPI long w_clock(void) { return (long) (clock() * 1000 / CLOCKS_PER_SEC); }
++static WINAPI int w__localtime64_s(struct tm* out, const int64_t* t)
++{
++    /* MSVC struct tm is 9 ints, same as the first 9 of glibc's. */
++    time_t v = *t;
++    struct tm tmp;
++    localtime_r(&v, &tmp);
++    memcpy(out, &tmp, 9 * sizeof(int));
++    return 0;
++}
++static WINAPI size_t w_strftime(char* s, size_t n, const char* f, const struct tm* t)
++{
++    struct tm full = {0};
++    memcpy(&full, t, 9 * sizeof(int));
++    return strftime(s, n, f, &full);
++}
++
++static __thread int crt_errno;
++static WINAPI int* w__errno(void) { return &crt_errno; }
++static WINAPI void w__invalid_parameter_noinfo(void) { win_log("CRT invalid parameter"); }
++static WINAPI void w__invalid_parameter_noinfo_noreturn(void) { fprintf(stderr, "goodix-engine: CRT invalid parameter (fatal)\n"); abort(); }
++static WINAPI void w_abort(void) { fprintf(stderr, "goodix-engine: abort()\n"); abort(); }
++static WINAPI void w_terminate(void) { fprintf(stderr, "goodix-engine: terminate()\n"); abort(); }
++
++/* CRT startup for a DLL. */
++typedef void WINAPI (*ms_pv)(void);
++typedef int WINAPI (*ms_pi)(void);
++static WINAPI void w__initterm(ms_pv* a, ms_pv* b) { for (; a < b; a++) if (*a) (*a)(); }
++static WINAPI int w__initterm_e(ms_pi* a, ms_pi* b)
++{
++    for (; a < b; a++)
++        if (*a) { int r = (*a)(); if (r) return r; }
++    return 0;
++}
++typedef struct { ms_pv* first; ms_pv* last; ms_pv* end; } onexit_table;
++static WINAPI int w__initialize_onexit_table(onexit_table* t) { if (t) t->first = t->last = t->end = NULL; return 0; }
++static WINAPI int w__register_onexit_function(onexit_table* t, ms_pv fn) { (void) t; (void) fn; return 0; }
++static WINAPI int w__execute_onexit_table(onexit_table* t) { (void) t; return 0; }
++static WINAPI int w__crt_atexit(ms_pv fn) { (void) fn; return 0; }
++static WINAPI int w__crt_at_quick_exit(ms_pv fn) { (void) fn; return 0; }
++static WINAPI void w__cexit(void) {}
++static WINAPI int w__seh_filter_dll(DWORD code, void* ep) { (void) code; (void) ep; return 0; }
++static WINAPI int w__configure_narrow_argv(int mode) { (void) mode; return 0; }
++static WINAPI int w__initialize_narrow_environment(void) { return 0; }
++
++/* ---- threads ------------------------------------------------------------ */
++
++typedef DWORD WINAPI (*ms_thread_fn)(void*);
++typedef unsigned WINAPI (*ms_beginthread_fn)(void*);
++struct thread_start { ms_thread_fn fn; void* arg; };
++static void* thread_tramp(void* p)
++{
++    struct thread_start s = *(struct thread_start*) p;
++    free(p);
++    win_thread_init();
++    return (void*) (uintptr_t) s.fn(s.arg);
++}
++/* Handles are small heap objects tagged by type. */
++enum { H_THREAD = 1, H_EVENT, H_FILE };
++typedef struct {
++    int type;
++    pthread_t thread;
++    pthread_mutex_t m;
++    pthread_cond_t c;
++    int signaled, manual;
++    FILE* file;
++} handle;
++
++static WINAPI HANDLE w_CreateThread(void* sa, size_t stack, ms_thread_fn fn, void* arg, DWORD flags, DWORD* tid)
++{
++    (void) sa; (void) stack; (void) flags;
++    handle* h = calloc(1, sizeof *h);
++    h->type = H_THREAD;
++    struct thread_start* s = malloc(sizeof *s);
++    s->fn = fn; s->arg = arg;
++    if (pthread_create(&h->thread, NULL, thread_tramp, s)) { free(h); free(s); return NULL; }
++    if (tid) *tid = 1;
++    win_log("CreateThread");
++    return h;
++}
++static WINAPI uintptr_t w__beginthreadex(void* sec, unsigned stack, ms_beginthread_fn fn, void* arg, unsigned flags, unsigned* tid)
++{
++    return (uintptr_t) w_CreateThread(sec, stack, (ms_thread_fn) fn, arg, flags, (DWORD*) tid);
++}
++static WINAPI BOOL w_TerminateThread(HANDLE h, DWORD code)
++{
++    (void) code;
++    handle* x = h;
++    if (x && x->type == H_THREAD) pthread_cancel(x->thread);
++    return 1;
++}
++
++static WINAPI HANDLE w_CreateEventW(void* sa, BOOL manual, BOOL initial, const WCHAR* name)
++{
++    (void) sa; (void) name;
++    handle* h = calloc(1, sizeof *h);
++    h->type = H_EVENT;
++    pthread_mutex_init(&h->m, NULL);
++    pthread_cond_init(&h->c, NULL);
++    h->manual = manual;
++    h->signaled = initial;
++    return h;
++}
++static WINAPI BOOL w_SetEvent(HANDLE hh)
++{
++    handle* h = hh;
++    if (!h || h->type != H_EVENT) return 0;
++    pthread_mutex_lock(&h->m);
++    h->signaled = 1;
++    pthread_cond_broadcast(&h->c);
++    pthread_mutex_unlock(&h->m);
++    return 1;
++}
++static WINAPI BOOL w_ResetEvent(HANDLE hh)
++{
++    handle* h = hh;
++    if (!h || h->type != H_EVENT) return 0;
++    pthread_mutex_lock(&h->m);
++    h->signaled = 0;
++    pthread_mutex_unlock(&h->m);
++    return 1;
++}
++static void deadline(struct timespec* ts, DWORD ms)
++{
++    clock_gettime(CLOCK_REALTIME, ts);
++    ts->tv_sec += ms / 1000;
++    ts->tv_nsec += (long) (ms % 1000) * 1000000;
++    if (ts->tv_nsec >= 1000000000) { ts->tv_sec++; ts->tv_nsec -= 1000000000; }
++}
++static WINAPI DWORD w_WaitForSingleObject(HANDLE hh, DWORD ms)
++{
++    handle* h = hh;
++    if (!h) return 0xFFFFFFFF;
++    if (h->type == H_THREAD) {
++        if (ms == 0xFFFFFFFF) { pthread_join(h->thread, NULL); return 0; }
++        struct timespec ts;
++        deadline(&ts, ms);
++        return pthread_timedjoin_np(h->thread, NULL, &ts) ? 0x102 : 0;
++    }
++    if (h->type != H_EVENT) return 0;
++    struct timespec ts;
++    deadline(&ts, ms);
++    int r = 0;
++    pthread_mutex_lock(&h->m);
++    while (!h->signaled && r == 0)
++        r = ms == 0xFFFFFFFF ? pthread_cond_wait(&h->c, &h->m) : pthread_cond_timedwait(&h->c, &h->m, &ts);
++    int got = h->signaled;
++    if (got && !h->manual) h->signaled = 0;
++    pthread_mutex_unlock(&h->m);
++    return got ? 0 : 0x102 /* WAIT_TIMEOUT */;
++}
++static WINAPI DWORD w_WaitForMultipleObjects(DWORD n, HANDLE* hs, BOOL all, DWORD ms)
++{
++    /* Poll: the engine uses this only for its worker threads. */
++    for (DWORD waited = 0;; waited += 5) {
++        int ready = 0, first = -1;
++        for (DWORD i = 0; i < n; i++)
++            if (w_WaitForSingleObject(hs[i], 0) == 0) { ready++; if (first < 0) first = (int) i; }
++        if ((all && ready == (int) n) || (!all && first >= 0)) return all ? 0 : (DWORD) first;
++        if (ms != 0xFFFFFFFF && waited >= ms) return 0x102;
++        usleep(5000);
++    }
++}
++static WINAPI BOOL w_CloseHandle(HANDLE hh)
++{
++    handle* h = hh;
++    if (!h || h == INVALID_HANDLE_VALUE) return 0;
++    if (h->type == H_FILE && h->file) fclose(h->file);
++    if (h->type == H_EVENT || h->type == H_FILE) free(h);
++    return 1; /* thread handles leak; few are created */
++}
++static WINAPI void w_Sleep(DWORD ms) { usleep((useconds_t) ms * 1000); }
++
++/* Critical sections: the 40-byte CRITICAL_SECTION holds a pointer to a
++ * recursive mutex. */
++static pthread_mutex_t cs_init_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t* cs_get(void* cs)
++{
++    pthread_mutex_t** slot = cs;
++    if (!*slot) {
++        pthread_mutex_lock(&cs_init_lock);
++        if (!*slot) {
++            pthread_mutexattr_t a;
++            pthread_mutexattr_init(&a);
++            pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
++            pthread_mutex_t* m = malloc(sizeof *m);
++            pthread_mutex_init(m, &a);
++            *slot = m;
++        }
++        pthread_mutex_unlock(&cs_init_lock);
++    }
++    return *slot;
++}
++static WINAPI void w_InitializeCriticalSection(void* cs) { memset(cs, 0, 40); cs_get(cs); }
++static WINAPI BOOL w_InitializeCriticalSectionEx(void* cs, DWORD spin, DWORD flags) { (void) spin; (void) flags; w_InitializeCriticalSection(cs); return 1; }
++static WINAPI void w_EnterCriticalSection(void* cs) { pthread_mutex_lock(cs_get(cs)); }
++static WINAPI void w_LeaveCriticalSection(void* cs) { pthread_mutex_unlock(cs_get(cs)); }
++static WINAPI void w_DeleteCriticalSection(void* cs) { (void) cs; }
++
++/* Condition variables: the 8-byte CONDITION_VARIABLE holds a pointer. */
++static pthread_cond_t* cv_get(void* cv)
++{
++    pthread_cond_t** slot = cv;
++    if (!*slot) {
++        pthread_mutex_lock(&cs_init_lock);
++        if (!*slot) { pthread_cond_t* c = malloc(sizeof *c); pthread_cond_init(c, NULL); *slot = c; }
++        pthread_mutex_unlock(&cs_init_lock);
++    }
++    return *slot;
++}
++static WINAPI void w_InitializeConditionVariable(void* cv) { *(void**) cv = NULL; cv_get(cv); }
++static WINAPI void w_WakeAllConditionVariable(void* cv) { pthread_cond_broadcast(cv_get(cv)); }
++static WINAPI BOOL w_SleepConditionVariableCS(void* cv, void* cs, DWORD ms)
++{
++    if (ms == 0xFFFFFFFF) return !pthread_cond_wait(cv_get(cv), cs_get(cs));
++    struct timespec ts;
++    deadline(&ts, ms);
++    return !pthread_cond_timedwait(cv_get(cv), cs_get(cs), &ts);
++}
++
++/* Interlocked singly-linked lists (used by the CRT). */
++static pthread_mutex_t slist_lock = PTHREAD_MUTEX_INITIALIZER;
++static WINAPI void w_InitializeSListHead(void* h) { memset(h, 0, 16); }
++static WINAPI void* w_InterlockedPushEntrySList(void* head, void* entry)
++{
++    pthread_mutex_lock(&slist_lock);
++    void** h = head;
++    void* old = h[0];
++    *(void**) entry = old;
++    h[0] = entry;
++    pthread_mutex_unlock(&slist_lock);
++    return old;
++}
++static WINAPI void* w_InterlockedFlushSList(void* head)
++{
++    pthread_mutex_lock(&slist_lock);
++    void** h = head;
++    void* old = h[0];
++    h[0] = NULL;
++    pthread_mutex_unlock(&slist_lock);
++    return old;
++}
++
++/* Fiber-local storage: per-thread slots. */
++#define NFLS 128
++static __thread void* fls[NFLS];
++static int fls_next = 1;
++static WINAPI DWORD w_FlsAlloc(void* cb) { (void) cb; return fls_next < NFLS ? (DWORD) fls_next++ : 0xFFFFFFFF; }
++static WINAPI void* w_FlsGetValue(DWORD i) { return i < NFLS ? fls[i] : NULL; }
++static WINAPI BOOL w_FlsSetValue(DWORD i, void* v) { if (i >= NFLS) return 0; fls[i] = v; return 1; }
++static WINAPI BOOL w_FlsFree(DWORD i) { (void) i; return 1; }
++
++/* ---- process, time, errors ---------------------------------------------- */
++
++static WINAPI DWORD w_GetLastError(void) { return last_error; }
++static WINAPI void w_SetLastError(DWORD e) { last_error = e; }
++static WINAPI DWORD w_GetCurrentProcessId(void) { return (DWORD) getpid(); }
++static WINAPI DWORD w_GetCurrentThreadId(void) { return (DWORD) gettid(); }
++static WINAPI HANDLE w_GetCurrentProcess(void) { return INVALID_HANDLE_VALUE; }
++static WINAPI BOOL w_TerminateProcess(HANDLE h, unsigned code) { (void) h; fprintf(stderr, "goodix-engine: TerminateProcess(%u)\n", code); _exit((int) code); }
++static WINAPI BOOL w_IsDebuggerPresent(void) { return 0; }
++static WINAPI BOOL w_IsProcessorFeaturePresent(DWORD f)
++{
++    /* SSE/SSE2/SSE3 and friends yes; never claim __fastfail (23). */
++    return f == 6 || f == 7 || f == 10 || f == 13 || f == 17;
++}
++static WINAPI void w_GetStartupInfoW(void* si) { memset(si, 0, 104); *(DWORD*) si = 104; }
++static WINAPI void* w_GetModuleHandleW(const WCHAR* name)
++{
++    if (!name) return win_main_image ? win_main_image->base : NULL;
++    char* a = w2a(name);
++    void* r = strcasestr(a, "GoodixEngineAdapter") && win_main_image ? win_main_image->base : NULL;
++    win_log("GetModuleHandleW(%s) = %p", a, r);
++    free(a);
++    return r;
++}
++static WINAPI void* w_EncodePointer(void* p) { return p; }
++static WINAPI void* w_LocalFree(void* p) { free(p); return NULL; }
++static WINAPI void* w_GetProcessHeap(void) { return (void*) 1; }
++static WINAPI void* w_HeapAlloc(void* h, DWORD flags, size_t n) { (void) h; return flags & 8 ? calloc(1, n) : malloc(n); }
++static WINAPI BOOL w_HeapFree(void* h, DWORD flags, void* p) { (void) h; (void) flags; free(p); return 1; }
++
++static WINAPI BOOL w_QueryPerformanceCounter(int64_t* c)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    *c = ts.tv_sec * 10000000LL + ts.tv_nsec / 100;
++    return 1;
++}
++static WINAPI void w_GetSystemTimeAsFileTime(uint64_t* ft)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    *ft = (uint64_t) ts.tv_sec * 10000000ULL + ts.tv_nsec / 100 + 116444736000000000ULL;
++}
++static WINAPI void w_GetLocalTime(uint16_t* st)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    struct tm t;
++    localtime_r(&ts.tv_sec, &t);
++    st[0] = t.tm_year + 1900; st[1] = t.tm_mon + 1; st[2] = t.tm_wday; st[3] = t.tm_mday;
++    st[4] = t.tm_hour; st[5] = t.tm_min; st[6] = t.tm_sec; st[7] = ts.tv_nsec / 1000000;
++}
++static WINAPI DWORD w_timeGetTime(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (DWORD) (ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++}
++static WINAPI void w_OutputDebugStringW(const WCHAR* s)
++{
++    if (!win_debug) return;
++    char* a = w2a(s);
++    fprintf(stderr, "[engine dbg] %s", a);
++    free(a);
++}
++static WINAPI int w_MultiByteToWideChar(unsigned cp, DWORD fl, const char* s, int n, WCHAR* d, int dn)
++{
++    (void) cp; (void) fl;
++    if (n < 0) n = (int) strlen(s) + 1;
++    if (!dn) return n;
++    int i = 0;
++    for (; i < n && i < dn; i++) d[i] = (unsigned char) s[i];
++    return i;
++}
++static WINAPI int w_WideCharToMultiByte(unsigned cp, DWORD fl, const WCHAR* s, int n, char* d, int dn, const char* def, BOOL* used)
++{
++    (void) cp; (void) fl; (void) def;
++    if (used) *used = 0;
++    if (n < 0) n = (int) wlen(s) + 1;
++    if (!dn) return n;
++    int i = 0;
++    for (; i < n && i < dn; i++) d[i] = s[i] < 128 ? (char) s[i] : '?';
++    return i;
++}
++static WINAPI DWORD w_GetSystemDirectoryW(WCHAR* buf, DWORD n)
++{
++    const char* s = "C:\\Windows\\System32";
++    DWORD l = (DWORD) strlen(s);
++    if (n <= l) return l + 1;
++    for (DWORD i = 0; i <= l; i++) buf[i] = (unsigned char) s[i];
++    return l;
++}
++
++/* ---- files via HANDLEs -------------------------------------------------- */
++
++static WINAPI HANDLE w_CreateFileW(const WCHAR* path, DWORD access, DWORD share, void* sa, DWORD disp, DWORD flags, HANDLE tmpl)
++{
++    (void) share; (void) sa; (void) flags; (void) tmpl;
++    char* a = w2a(path);
++    if (!strncmp(a, "\\\\.\\", 4)) { /* device paths (SGX driver etc.) */
++        win_log("CreateFileW(%s): device, refused", a);
++        free(a);
++        last_error = ERROR_FILE_NOT_FOUND;
++        return INVALID_HANDLE_VALUE;
++    }
++    const char* mode;
++    int wr = access & 0x40000000; /* GENERIC_WRITE */
++    if (disp == 2 /* CREATE_ALWAYS */ || disp == 1 /* CREATE_NEW */) mode = "w+b";
++    else if (disp == 4 /* OPEN_ALWAYS */) mode = "a+b";
++    else mode = wr ? "r+b" : "rb";
++    FILE* f = open_mapped(a, mode);
++    if (f && disp == 4) fseek(f, 0, SEEK_SET);
++    free(a);
++    if (!f) { last_error = ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
++    handle* h = calloc(1, sizeof *h);
++    h->type = H_FILE;
++    h->file = f;
++    return h;
++}
++static WINAPI BOOL w_ReadFile(HANDLE hh, void* b, DWORD n, DWORD* got, void* ov)
++{
++    (void) ov;
++    handle* h = hh;
++    if (!h || h == INVALID_HANDLE_VALUE || h->type != H_FILE) return 0;
++    size_t r = fread(b, 1, n, h->file);
++    if (got) *got = (DWORD) r;
++    return 1;
++}
++static WINAPI BOOL w_WriteFile(HANDLE hh, const void* b, DWORD n, DWORD* put, void* ov)
++{
++    (void) ov;
++    handle* h = hh;
++    if (!h || h == INVALID_HANDLE_VALUE || h->type != H_FILE) return 0;
++    size_t r = fwrite(b, 1, n, h->file);
++    if (put) *put = (DWORD) r;
++    return 1;
++}
++static WINAPI DWORD w_SetFilePointer(HANDLE hh, int32_t lo, int32_t* hi, DWORD how)
++{
++    handle* h = hh;
++    if (!h || h->type != H_FILE) return 0xFFFFFFFF;
++    int64_t off = hi ? ((int64_t) *hi << 32) | (uint32_t) lo : lo;
++    fseeko(h->file, off, (int) how);
++    int64_t pos = ftello(h->file);
++    if (hi) *hi = (int32_t) (pos >> 32);
++    return (DWORD) pos;
++}
++static WINAPI DWORD w_GetFileSize(HANDLE hh, DWORD* hi)
++{
++    handle* h = hh;
++    if (!h || h->type != H_FILE) return 0xFFFFFFFF;
++    struct stat st;
++    fstat(fileno(h->file), &st);
++    if (hi) *hi = (DWORD) (st.st_size >> 32);
++    return (DWORD) st.st_size;
++}
++static WINAPI BOOL w_DeleteFileW(const WCHAR* path) { return w__wremove(path) == 0; }
++static WINAPI BOOL w_CopyFileW(const WCHAR* from, const WCHAR* to, BOOL fail_if_exists)
++{
++    (void) fail_if_exists;
++    char *a = w2a(from), *b = w2a(to);
++    FILE *i = open_mapped(a, "rb"), *o = i ? open_mapped(b, "wb") : NULL;
++    char buf[8192];
++    size_t n;
++    while (i && o && (n = fread(buf, 1, sizeof buf, i)) > 0) fwrite(buf, 1, n, o);
++    if (i) fclose(i);
++    if (o) fclose(o);
++    free(a); free(b);
++    return i && o;
++}
++static WINAPI BOOL w_CreateDirectoryA(const char* path, void* sa)
++{
++    (void) sa;
++    char* p = map_path(path);
++    mkdirs_for(p);
++    int r = mkdir(p, 0700);
++    free(p);
++    return !r || errno == EEXIST;
++}
++static WINAPI HANDLE w_FindFirstFileW(const WCHAR* pat, void* data) { (void) pat; (void) data; last_error = ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
++static WINAPI BOOL w_GetDiskFreeSpaceExW(const WCHAR* d, uint64_t* a, uint64_t* t, uint64_t* f)
++{
++    (void) d;
++    if (a) *a = 1ULL << 34;
++    if (t) *t = 1ULL << 36;
++    if (f) *f = 1ULL << 34;
++    return 1;
++}
++static WINAPI BOOL w_DeviceIoControl(HANDLE h, DWORD code, void* in, DWORD inn, void* out, DWORD outn, DWORD* ret, void* ov)
++{
++    (void) h; (void) in; (void) inn; (void) out; (void) outn; (void) ov;
++    win_log("DeviceIoControl(0x%x) refused", code);
++    if (ret) *ret = 0;
++    last_error = ERROR_NOT_SUPPORTED;
++    return 0;
++}
++static WINAPI BOOL w_GetOverlappedResult(HANDLE h, void* ov, DWORD* n, BOOL wait) { (void) h; (void) ov; (void) wait; if (n) *n = 0; return 0; }
++
++/* ---- exceptions: none expected; report if they happen ------------------- */
++
++static WINAPI void w_RaiseException(DWORD code, DWORD flags, DWORD n, const uintptr_t* args)
++{
++    (void) flags; (void) n; (void) args;
++    fprintf(stderr, "goodix-engine: the DLL raised exception 0x%08x\n", code);
++    abort();
++}
++static WINAPI void w_RtlUnwindEx(void) { fprintf(stderr, "goodix-engine: RtlUnwindEx\n"); abort(); }
++static WINAPI void w_RtlCaptureContext(void* ctx) { memset(ctx, 0, 1232); }
++static WINAPI void* w_RtlLookupFunctionEntry(uint64_t pc, uint64_t* base, void* h) { (void) pc; (void) h; if (base) *base = 0; return NULL; }
++static WINAPI void* w_RtlVirtualUnwind(void) { return NULL; }
++static WINAPI int w___C_specific_handler(void) { return 1; /* ExceptionContinueSearch */ }
++static WINAPI long w_UnhandledExceptionFilter(void* ep) { (void) ep; return 0; }
++static WINAPI void* w_SetUnhandledExceptionFilter(void* f) { (void) f; return NULL; }
++static WINAPI void* w_RtlPcToFileHeader(void* pc, void** base)
++{
++    pe_image* img = win_main_image;
++    void* b = img && (uint8_t*) pc >= img->base && (uint8_t*) pc < img->base + img->size ? img->base : NULL;
++    if (base) *base = b;
++    return b;
++}
++
++/* ---- registry, ETW, COM, power, dumps: "not available" ------------------ */
++
++static WINAPI int32_t w_RegOpenKeyExW(void* k, const WCHAR* sub, DWORD o, DWORD s, void** out)
++{
++    (void) k; (void) o; (void) s;
++    if (win_debug) { char* a = w2a(sub); win_log("RegOpenKeyExW(%s)", a); free(a); }
++    if (out) *out = NULL;
++    return ERROR_FILE_NOT_FOUND;
++}
++static WINAPI int32_t w_RegCreateKeyExW(void* k, const WCHAR* sub, DWORD r, WCHAR* cls, DWORD o, DWORD s, void* sa, void** out, DWORD* disp)
++{
++    (void) k; (void) sub; (void) r; (void) cls; (void) o; (void) s; (void) sa; (void) disp;
++    if (out) *out = NULL;
++    return ERROR_FILE_NOT_FOUND;
++}
++static WINAPI int32_t w_RegQueryValueExW(void* k, const WCHAR* n, DWORD* r, DWORD* t, void* d, DWORD* l)
++{
++    (void) k; (void) r; (void) t; (void) d; (void) l;
++    if (win_debug) { char* a = w2a(n); win_log("RegQueryValueExW(%s)", a); free(a); }
++    return ERROR_FILE_NOT_FOUND;
++}
++static WINAPI int32_t w_RegSetValueExW(void* k, const WCHAR* n, DWORD r, DWORD t, const void* d, DWORD l) { (void) k; (void) n; (void) r; (void) t; (void) d; (void) l; return 0; }
++static WINAPI int32_t w_RegCloseKey(void* k) { (void) k; return 0; }
++static WINAPI int32_t w_RegOpenCurrentUser(DWORD a, void** out) { (void) a; if (out) *out = NULL; return ERROR_FILE_NOT_FOUND; }
++static WINAPI BOOL w_LookupAccountNameW(void) { last_error = ERROR_NOT_SUPPORTED; return 0; }
++static WINAPI DWORD w_EventRegister(const void* g, void* cb, void* ctx, uint64_t* h) { (void) g; (void) cb; (void) ctx; if (h) *h = 0; return 0; }
++static WINAPI DWORD w_EventUnregister(uint64_t h) { (void) h; return 0; }
++static WINAPI DWORD w_EventSetInformation(void) { return 0; }
++static WINAPI int32_t w_CoInitializeEx(void* r, DWORD m) { (void) r; (void) m; return S_OK; }
++static WINAPI void w_CoUninitialize(void) {}
++static WINAPI int32_t w_CoInitializeSecurity(void) { return S_OK; }
++static WINAPI int32_t w_CoSetProxyBlanket(void) { return E_NOTIMPL; }
++static WINAPI int32_t w_CoCreateInstance(const void* c, void* o, DWORD ctx, const void* iid, void** out) { (void) c; (void) o; (void) ctx; (void) iid; if (out) *out = NULL; return E_NOTIMPL; }
++static WINAPI int32_t w_CoCreateGuid(void* g) { getrandom(g, 16, 0); return S_OK; }
++static WINAPI DWORD w_PowerSettingRegisterNotification(const void* g, DWORD f, void* r, void** h) { (void) g; (void) f; (void) r; if (h) *h = NULL; return 0; }
++static WINAPI DWORD w_PowerSettingUnregisterNotification(void* h) { (void) h; return 0; }
++static WINAPI BOOL w_MiniDumpWriteDump(void) { return 0; }
++
++/* ---- the table ---------------------------------------------------------- */
++
++#define E(n) { NULL, #n, (void*) w_##n }
++pe_export winapi_table[] = {
++    /* KERNEL32 */
++    E(RaiseException), E(RtlUnwindEx), E(InterlockedPushEntrySList), E(InterlockedFlushSList),
++    E(FlsAlloc), E(FlsGetValue), E(FlsSetValue), E(FlsFree),
++    E(InitializeCriticalSection), E(InitializeCriticalSectionEx), E(EnterCriticalSection),
++    E(LeaveCriticalSection), E(DeleteCriticalSection), E(GetModuleHandleW), E(GetStartupInfoW),
++    E(Sleep), E(GetProcessHeap), E(HeapFree), E(HeapAlloc), E(GetLastError), E(SetLastError),
++    E(WaitForMultipleObjects), E(WaitForSingleObject), E(DeleteFileW), E(OutputDebugStringW),
++    E(CloseHandle), E(SetEvent), E(ResetEvent), E(CreateEventW), E(GetCurrentProcessId),
++    E(CreateThread), E(GetCurrentThreadId), E(GetLocalTime), E(CopyFileW),
++    E(MultiByteToWideChar), E(WideCharToMultiByte), E(GetDiskFreeSpaceExW), E(IsDebuggerPresent),
++    E(RtlPcToFileHeader), E(GetSystemDirectoryW), E(TerminateThread), E(InitializeSListHead),
++    E(GetOverlappedResult), E(CreateDirectoryA), E(CreateFileW), E(ReadFile), E(SetFilePointer),
++    E(GetFileSize), E(WriteFile), E(SetUnhandledExceptionFilter), E(GetCurrentProcess),
++    E(EncodePointer), E(QueryPerformanceCounter), E(DeviceIoControl), E(FindFirstFileW),
++    E(GetSystemTimeAsFileTime), E(LocalFree), E(__C_specific_handler), E(RtlCaptureContext),
++    E(RtlLookupFunctionEntry), E(RtlVirtualUnwind), E(UnhandledExceptionFilter),
++    E(TerminateProcess), E(IsProcessorFeaturePresent), E(InitializeConditionVariable),
++    E(WakeAllConditionVariable), E(SleepConditionVariableCS),
++    /* ADVAPI32 */
++    E(RegOpenCurrentUser), E(EventUnregister), E(EventRegister), E(RegSetValueExW),
++    E(RegQueryValueExW), E(RegOpenKeyExW), E(RegCreateKeyExW), E(LookupAccountNameW),
++    E(EventSetInformation), E(RegCloseKey),
++    /* OLE32, dbghelp, WINMM, power */
++    E(CoUninitialize), E(CoInitializeEx), E(CoInitializeSecurity), E(CoSetProxyBlanket),
++    E(CoCreateInstance), E(CoCreateGuid), E(MiniDumpWriteDump), E(timeGetTime),
++    E(PowerSettingRegisterNotification), E(PowerSettingUnregisterNotification),
++    /* UCRT */
++    E(qsort), E(abs), E(__stdio_common_vfwprintf), E(fflush), E(__stdio_common_vswprintf),
++    E(__stdio_common_vsprintf), E(__stdio_common_vfprintf), E(_wfopen), E(__stdio_common_vswprintf_s),
++    E(__stdio_common_vsprintf_s), E(_wfopen_s), E(__acrt_iob_func), E(ftell), E(fwrite),
++    E(_ftelli64), E(fseek), E(fread), E(fclose), E(_wfsopen), E(__stdio_common_vsnprintf_s),
++    E(fputs), E(putchar), E(getchar), E(fopen_s), E(fread_s),
++    E(_wremove), E(_wrename), E(_waccess), E(_waccess_s), E(_access_s), E(_wmkdir),
++    E(_isnan), E(fabs), E(_finite), E(strftime), E(clock), E(_localtime64_s), E(_time64),
++    E(wcscpy), E(memset), E(wcsncpy_s), E(strcpy_s), E(strncmp), E(wcscpy_s), E(wcslen),
++    E(_wcsicmp), E(wmemcpy_s), E(strtok_s), E(_stricmp), E(strcmp), E(strlen),
++    E(_beginthreadex), E(terminate), E(_cexit), E(_crt_at_quick_exit), E(_errno),
++    E(_invalid_parameter_noinfo), E(_crt_atexit), E(_initterm_e), E(_execute_onexit_table),
++    E(_invalid_parameter_noinfo_noreturn), E(_register_onexit_function),
++    E(_initialize_onexit_table), E(abort), E(_initialize_narrow_environment),
++    E(_seh_filter_dll), E(_configure_narrow_argv), E(_initterm),
++    E(realloc), E(free), E(malloc), E(calloc), E(atol),
++    { NULL, NULL, NULL },
++};
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
 index 00000000..7e8cfdca
@@ -1694,12 +3835,271 @@ index 00000000..129f2be6
 + * sensor. Returns FALSE with error set when no known key matches. */
 +gboolean goodix_find_psk(const guint8* sensor_hash, guint16 hash_len,
 +                         guint8 out_psk[GOODIX_PSK_LEN], GError** error);
+diff --git c/libfprint/drivers/goodixtls/goodix52xd-engine.c w/libfprint/drivers/goodixtls/goodix52xd-engine.c
+new file mode 100644
+index 00000000..4fdbed6f
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/goodix52xd-engine.c
+@@ -0,0 +1,222 @@
++/* Client for goodix-engine-helper (see engine/gx-helper.c).
++ *
++ * The helper runs Goodix's algorithm from the Windows driver in its own
++ * process, so the driver never maps foreign code into fprintd. It is
++ * started on first use and restarted once if it dies. Calls are
++ * synchronous: one identify takes tens of milliseconds per template. */
++#define FP_COMPONENT "goodixtls52xd"
++
++#include "goodix52xd-engine.h"
++
++#include "drivers_api.h"
++
++#include <string.h>
++
++#ifndef GOODIX_ENGINE_HELPER_PATH
++#define GOODIX_ENGINE_HELPER_PATH "/usr/libexec/goodix-engine-helper"
++#endif
++
++struct _GoodixEngine {
++    GSubprocess* proc;
++    GOutputStream* in;
++    GInputStream* out;
++};
++
++GoodixEngine* goodix_engine_new(void) { return g_new0(GoodixEngine, 1); }
++
++static void engine_stop(GoodixEngine* e)
++{
++    if (e->proc) {
++        g_subprocess_force_exit(e->proc);
++        g_clear_object(&e->proc);
++    }
++    e->in = NULL;
++    e->out = NULL;
++}
++
++void goodix_engine_free(GoodixEngine* e)
++{
++    if (!e)
++        return;
++    engine_stop(e);
++    g_free(e);
++}
++
++static gboolean helper_call_once(GoodixEngine* e, guint32 cmd, GBytes* payload, gint* status,
++                          GBytes** reply, GError** error)
++{
++    gsize plen = payload ? g_bytes_get_size(payload) : 0;
++    guint32 hdr[2] = { GUINT32_TO_LE(cmd), GUINT32_TO_LE((guint32) plen) };
++    if (!g_output_stream_write_all(e->in, hdr, sizeof hdr, NULL, NULL, error))
++        return FALSE;
++    if (plen && !g_output_stream_write_all(e->in, g_bytes_get_data(payload, NULL), plen,
++                                           NULL, NULL, error))
++        return FALSE;
++    if (!g_output_stream_flush(e->in, NULL, error))
++        return FALSE;
++    guint32 rhdr[2];
++    gsize got = 0;
++    if (!g_input_stream_read_all(e->out, rhdr, sizeof rhdr, &got, NULL, error))
++        return FALSE;
++    if (got != sizeof rhdr) {
++        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BROKEN_PIPE, "Goodix engine helper exited");
++        return FALSE;
++    }
++    guint32 rlen = GUINT32_FROM_LE(rhdr[1]);
++    if (rlen > 64u << 20) {
++        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Goodix engine helper reply too large");
++        return FALSE;
++    }
++    guint8* buf = g_malloc(rlen ? rlen : 1);
++    if (!g_input_stream_read_all(e->out, buf, rlen, &got, NULL, error) || got != rlen) {
++        g_free(buf);
++        if (error && !*error)
++            g_set_error(error, G_IO_ERROR, G_IO_ERROR_BROKEN_PIPE, "Goodix engine helper exited");
++        return FALSE;
++    }
++    *status = (gint32) GUINT32_FROM_LE(rhdr[0]);
++    *reply = g_bytes_new_take(buf, rlen);
++    return TRUE;
++}
++
++static gboolean engine_start(GoodixEngine* e, GError** error)
++{
++    if (e->proc)
++        return TRUE;
++    const gchar* path = g_getenv("GOODIX_ENGINE_HELPER");
++    if (!path)
++        path = GOODIX_ENGINE_HELPER_PATH;
++    e->proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
++                               error, path, NULL);
++    if (!e->proc)
++        return FALSE;
++    e->in = g_subprocess_get_stdin_pipe(e->proc);
++    e->out = g_subprocess_get_stdout_pipe(e->proc);
++    gint status = GX_ST_ERROR;
++    g_autoptr(GBytes) reply = NULL;
++    if (!helper_call_once(e, GX_CMD_INIT, NULL, &status, &reply, error)) {
++        engine_stop(e);
++        return FALSE;
++    }
++    if (status != GX_ST_OK) {
++        engine_stop(e);
++        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
++                    "Goodix engine not set up: copy GoodixEngineAdapter.dll and goodix.dat "
++                    "from Windows into /var/lib/fprint/goodix-engine "
++                    "(fetch-goodix-engine.sh)");
++        return FALSE;
++    }
++    return TRUE;
++}
++
++/* One request, restarting the helper once if it has died. */
++static gboolean call(GoodixEngine* e, guint32 cmd, GBytes* payload, gint* status,
++                     GBytes** reply, GError** error)
++{
++    for (int attempt = 0; attempt < 2; attempt++) {
++        g_autoptr(GError) local = NULL;
++        if (!engine_start(e, error))
++            return FALSE;
++        if (helper_call_once(e, cmd, payload, status, reply, &local))
++            return TRUE;
++        fp_warn("Goodix engine helper failed (%s), restarting it", local->message);
++        engine_stop(e);
++        if (attempt == 1 || cmd == GX_CMD_ENROLL_ADD || cmd == GX_CMD_ENROLL_FINISH) {
++            /* Enrollment state lived in the dead helper. */
++            g_propagate_error(error, g_steal_pointer(&local));
++            return FALSE;
++        }
++    }
++    return FALSE;
++}
++
++static gint32 reply_int(GBytes* reply, guint i)
++{
++    gsize n = 0;
++    const guint8* d = g_bytes_get_data(reply, &n);
++    gint32 v = 0;
++    if (n >= (i + 1) * 4)
++        memcpy(&v, d + i * 4, 4);
++    return GINT32_FROM_LE(v);
++}
++
++static GBytes* frames_payload(const guint16* frames, guint n, GByteArray* extra)
++{
++    GByteArray* a = g_byte_array_new();
++    guint32 n_le = GUINT32_TO_LE(n);
++    g_byte_array_append(a, (const guint8*) &n_le, 4);
++    g_byte_array_append(a, (const guint8*) frames, n * GX_FRAME_PIXELS * 2);
++    if (extra)
++        g_byte_array_append(a, extra->data, extra->len);
++    return g_byte_array_free_to_bytes(a);
++}
++
++static gint fail(GError** error, const char* what)
++{
++    if (error && !*error)
++        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Goodix engine: %s failed", what);
++    return GX_ST_ERROR;
++}
++
++gint goodix_engine_enroll_start(GoodixEngine* e, guint samples, GError** error)
++{
++    guint32 s = GUINT32_TO_LE(samples);
++    g_autoptr(GBytes) p = g_bytes_new(&s, 4);
++    g_autoptr(GBytes) reply = NULL;
++    gint status;
++    if (!call(e, GX_CMD_ENROLL_START, p, &status, &reply, error) || status != GX_ST_OK)
++        return fail(error, "enroll start");
++    return GX_ST_OK;
++}
++
++gint goodix_engine_enroll_add(GoodixEngine* e, const guint16* frames, guint n, gint* count,
++                              GError** error)
++{
++    g_autoptr(GBytes) p = frames_payload(frames, n, NULL);
++    g_autoptr(GBytes) reply = NULL;
++    gint status;
++    if (!call(e, GX_CMD_ENROLL_ADD, p, &status, &reply, error) || status == GX_ST_ERROR)
++        return fail(error, "enroll");
++    *count = reply_int(reply, 0);
++    fp_dbg("engine enroll: status %d count %d quality %d coverage %d overlap %d", status,
++           *count, reply_int(reply, 1), reply_int(reply, 2), reply_int(reply, 3));
++    return status;
++}
++
++GBytes* goodix_engine_enroll_finish(GoodixEngine* e, GError** error)
++{
++    g_autoptr(GBytes) reply = NULL;
++    gint status;
++    if (!call(e, GX_CMD_ENROLL_FINISH, NULL, &status, &reply, error) || status != GX_ST_OK ||
++        g_bytes_get_size(reply) == 0) {
++        fail(error, "enroll finish");
++        return NULL;
++    }
++    return g_steal_pointer(&reply);
++}
++
++gint goodix_engine_identify(GoodixEngine* e, const guint16* frames, guint n,
++                            GPtrArray* templates, gint* match, GError** error)
++{
++    g_autoptr(GByteArray) t = g_byte_array_new();
++    guint32 nt = GUINT32_TO_LE(templates->len);
++    g_byte_array_append(t, (const guint8*) &nt, 4);
++    for (guint i = 0; i < templates->len; i++) {
++        GBytes* b = g_ptr_array_index(templates, i);
++        gsize len = b ? g_bytes_get_size(b) : 0;
++        guint32 l = GUINT32_TO_LE((guint32) len);
++        g_byte_array_append(t, (const guint8*) &l, 4);
++        if (len)
++            g_byte_array_append(t, g_bytes_get_data(b, NULL), len);
++    }
++    g_autoptr(GBytes) p = frames_payload(frames, n, t);
++    g_autoptr(GBytes) reply = NULL;
++    gint status;
++    *match = -1;
++    if (!call(e, GX_CMD_IDENTIFY, p, &status, &reply, error) || status == GX_ST_ERROR)
++        return fail(error, "identify");
++    *match = reply_int(reply, 0);
++    fp_dbg("engine identify: status %d match %d quality %d coverage %d", status, *match,
++           reply_int(reply, 1), reply_int(reply, 2));
++    return status;
++}
+diff --git c/libfprint/drivers/goodixtls/goodix52xd-engine.h w/libfprint/drivers/goodixtls/goodix52xd-engine.h
+new file mode 100644
+index 00000000..c0ce0703
+--- /dev/null
++++ w/libfprint/drivers/goodixtls/goodix52xd-engine.h
+@@ -0,0 +1,25 @@
++/* Client for goodix-engine-helper: matching for the 52xd sensor with
++ * Goodix's own algorithm, run in a separate process. */
++#pragma once
++
++#include <glib.h>
++#include <gio/gio.h>
++
++#include "engine/gx-helper-proto.h"
++
++typedef struct _GoodixEngine GoodixEngine;
++
++GoodixEngine* goodix_engine_new(void);
++void goodix_engine_free(GoodixEngine* engine);
++
++/* frames: n frames of GX_FRAME_PIXELS u16 in sensor order (64 rows of 80).
++ * Each call returns a GX_ST_* status, or GX_ST_ERROR with @error set. */
++gint goodix_engine_enroll_start(GoodixEngine* engine, guint samples, GError** error);
++gint goodix_engine_enroll_add(GoodixEngine* engine, const guint16* frames, guint n,
++                              gint* count, GError** error);
++/* Returns the packed template, or NULL with @error set. */
++GBytes* goodix_engine_enroll_finish(GoodixEngine* engine, GError** error);
++/* templates: GBytes* per candidate (NULL entries never match).
++ * *match: index of the matching template, or -1. */
++gint goodix_engine_identify(GoodixEngine* engine, const guint16* frames, guint n,
++                            GPtrArray* templates, gint* match, GError** error);
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
 new file mode 100644
-index 00000000..c30794e0
+index 00000000..41f8eb97
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.c
-@@ -0,0 +1,1013 @@
+@@ -0,0 +1,1281 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -1741,6 +4141,7 @@ index 00000000..c30794e0
 +#include "goodix.h"
 +#include "goodix_proto.h"
 +#include "goodix52xd.h"
++#include "goodix52xd-engine.h"
 +
 +#include <math.h>
 +
@@ -1764,7 +4165,28 @@ index 00000000..c30794e0
 +  GSList* frames;
 +
 +  Goodix52xdPix empty_img[GOODIX52XD_FRAME_SIZE];
++
++  /* Matching with Goodix's own algorithm (goodix52xd-engine.c). */
++  GoodixEngine* engine;
++  guint16* touch_frames; /* last touch, sensor order (64 rows of 80) */
++  guint n_touch_frames;
++  gboolean waiting_lift; /* polling single frames until the finger is gone */
++  FpiSsm* scan_ssm;      /* running scan, if any */
++  gboolean scan_delayed; /* scan_ssm is waiting on a timer */
++  gboolean deactivating;
++  gboolean scan_io;            /* a sensor command of the scan is in flight */
++  gboolean deactivate_pending; /* finish deactivating when the scan stops */
 +};
++
++static void finish_deactivate(FpImageDevice* img_dev);
++
++/* Frame mean (12-bit) above which no finger is on the sensor: about 1500
++ * with a finger, 3900 without, at the image DAC we use. */
++#define GOODIX52XD_NO_FINGER_MEAN 3000
++#define GOODIX52XD_LIFT_POLL_MS 100
++
++/* Enroll samples, as many as the Windows driver asks for. */
++#define GOODIX52XD_ENROLL_SAMPLES 16
 +
 +G_DECLARE_FINAL_TYPE(FpiDeviceGoodixTls52XD, fpi_device_goodixtls52xd, FPI,
 +                     DEVICE_GOODIXTLS52XD, FpiDeviceGoodixTls);
@@ -2384,6 +4806,20 @@ index 00000000..c30794e0
 +    return out;
 +}
 +
++static double frame_mean(const Goodix52xdPix* f)
++{
++    guint64 sum = 0;
++    for (int i = 0; i < GOODIX52XD_FRAME_SIZE; i++)
++        sum += f[i];
++    return (double) sum / GOODIX52XD_FRAME_SIZE;
++}
++
++static double no_finger_mean(void)
++{
++    const char* env = g_getenv("GOODIX_NO_FINGER_MEAN");
++    return env ? g_ascii_strtod(env, NULL) : GOODIX52XD_NO_FINGER_MEAN;
++}
++
 +static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
 +                             gpointer ssm, GError* err)
 +{
@@ -2394,14 +4830,64 @@ index 00000000..c30794e0
 +
 +
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++
++    if (self->deactivating) {
++        fpi_ssm_mark_completed(ssm);
++        return;
++    }
++
++    /* After a capture: the sensor has no reliable finger-up event here, so
++     * look at single frames until the finger has gone. */
++    if (self->waiting_lift) {
++        Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE];
++        decode_frame(frame, data);
++        double mean = frame_mean(frame);
++        if (mean > no_finger_mean()) {
++            fp_dbg("finger lifted (frame mean %.0f)", mean);
++            self->waiting_lift = FALSE;
++            fpi_image_device_report_finger_status(FP_IMAGE_DEVICE(dev), FALSE);
++            fpi_ssm_next_state(ssm);
++        } else {
++            self->scan_delayed = TRUE;
++            fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE,
++                                          GOODIX52XD_LIFT_POLL_MS);
++        }
++        return;
++    }
++
 +    save_frame(self, data);
 +    if (g_slist_length(self->frames) <= GOODIX52XD_CAP_FRAMES) {
 +        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
++    }
++    else if (frame_mean(g_slist_last(self->frames)->data) > no_finger_mean()) {
++        /* The finger detector fired without a finger: re-arm quietly. */
++        fp_dbg("no finger in capture (frame mean %.0f), waiting again",
++               frame_mean(g_slist_last(self->frames)->data));
++        g_slist_free_full(self->frames, g_free);
++        self->frames = g_slist_alloc();
++        self->scan_delayed = TRUE;
++        fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_DOWN, 50);
 +    }
 +    else {
 +        GSList* raw_frames = g_slist_nth(self->frames, 1);
 +
 +        FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
++
++        /* Keep this touch's raw frames for the engine, transposed into
++         * the sensor's own order: our frames are 64 wide by 80 tall,
++         * Goodix's algorithm wants 64 rows of 80. */
++        g_clear_pointer(&self->touch_frames, g_free);
++        self->n_touch_frames = 0;
++        self->touch_frames = g_new(guint16, GOODIX52XD_CAP_FRAMES * GX_FRAME_PIXELS + GX_FRAME_PIXELS);
++        for (GSList* l = raw_frames; l; l = l->next) {
++            const Goodix52xdPix* f = l->data;
++            if (!f || self->n_touch_frames > GOODIX52XD_CAP_FRAMES)
++                continue;
++            guint16* o = self->touch_frames + self->n_touch_frames++ * GX_FRAME_PIXELS;
++            for (int y = 0; y < GOODIX52XD_HEIGHT; y++)
++                for (int x = 0; x < GOODIX52XD_WIDTH; x++)
++                    o[x * GOODIX52XD_HEIGHT + y] = f[x + y * GOODIX52XD_WIDTH];
++        }
 +        FpImage* img = build_image(raw_frames);
 +
 +        g_slist_free_full(self->frames, g_free);
@@ -2416,12 +4902,11 @@ index 00000000..c30794e0
 +                fclose(f);
 +            }
 +        }
++        fpi_image_device_report_finger_status(img_dev, TRUE);
 +        fpi_image_device_image_captured(img_dev, img);
 +
-+
-+        fpi_image_device_report_finger_status(img_dev, FALSE);
-+
-+        fpi_ssm_next_state(ssm);
++        self->waiting_lift = TRUE;
++        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
 +    }
 +}
 +
@@ -2532,15 +5017,24 @@ index 00000000..c30794e0
 +    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
 +
++    self->scan_delayed = FALSE;
++    if (self->deactivating) {
++        fpi_ssm_mark_completed(ssm);
++        return;
++    }
++
 +    switch (fpi_ssm_get_cur_state(ssm)) {
 +
 +    case SCAN_STAGE_SWITCH_TO_FDT_MODE:
++        self->scan_io = TRUE;
 +        goodix_send_mcu_switch_to_fdt_mode(dev, (guint8*) fdt_switch_state_mode_52xd,
 +                                           sizeof(fdt_switch_state_mode_52xd), FALSE, NULL,
 +                                           check_none_cmd, ssm);
 +        break;
 +
 +    case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
++        /* Waits for a finger, possibly forever: deactivation drops it. */
++        self->scan_io = FALSE;
 +        // FDT Down Cali
 +        fdt_switch_state_down_52xd[2] = self->otp[33];
 +        fdt_switch_state_down_52xd[4] = self->otp[41];
@@ -2566,7 +5060,7 @@ index 00000000..c30794e0
 +                                           receive_fdt_down_ack, ssm);
 +        break;
 +    case SCAN_STAGE_GET_IMG:
-+        fpi_image_device_report_finger_status(img_dev, TRUE);
++        self->scan_io = TRUE;
 +        /* Register 0x022c is written 05 03 (0x0305) before the image, as the
 +         * Windows driver does. The 2021 code had "guint16 payload = {0x05,
 +         * 0x03}", which C reads as 0x0005. GOODIX_REG22C overrides it, for
@@ -2605,8 +5099,15 @@ index 00000000..c30794e0
 +
 +static void scan_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
 +{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    self->scan_ssm = NULL;
++    self->scan_delayed = FALSE;
++    self->scan_io = FALSE;
++    if (self->deactivate_pending)
++        finish_deactivate(FP_IMAGE_DEVICE(dev));
 +    if (error) {
 +        fp_err("failed to scan: %s (code: %d)", error->message, error->code);
++        g_error_free(error);
 +        return;
 +    }
 +    fp_dbg("finished scan");
@@ -2614,8 +5115,8 @@ index 00000000..c30794e0
 +
 +static void scan_start(FpiDeviceGoodixTls52XD* dev)
 +{
-+    fpi_ssm_start(fpi_ssm_new(FP_DEVICE(dev), scan_run_state, SCAN_STAGE_NUM),
-+                  scan_complete);
++    dev->scan_ssm = fpi_ssm_new(FP_DEVICE(dev), scan_run_state, SCAN_STAGE_NUM);
++    fpi_ssm_start(dev->scan_ssm, scan_complete);
 +}
 +
 +// ---- SCAN SECTION END ----
@@ -2648,6 +5149,7 @@ index 00000000..c30794e0
 +
 +static void dev_activate(FpImageDevice *img_dev) {
 +    FpDevice* dev = FP_DEVICE(img_dev);
++    FPI_DEVICE_GOODIXTLS52XD(img_dev)->deactivating = FALSE;
 +
 +    fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
 +                  activate_complete);
@@ -2665,10 +5167,36 @@ index 00000000..c30794e0
 +    }
 +}
 +
-+static void goodix52xd_reset_state(FpiDeviceGoodixTls52XD* self) {}
++static void goodix52xd_reset_state(FpiDeviceGoodixTls52XD* self)
++{
++    self->waiting_lift = FALSE;
++}
 +
 +static void dev_deactivate(FpImageDevice *img_dev) {
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
++
++    /* A scan waiting on one of our timers must not wake up after the TLS
++     * session is gone. One waiting on the sensor is dropped by
++     * goodix_reset_state(). */
++    self->deactivating = TRUE;
++    if (self->scan_ssm && self->scan_delayed) {
++        fpi_ssm_cancel_delayed_state_change(self->scan_ssm);
++        self->scan_delayed = FALSE;
++        fpi_ssm_mark_completed(self->scan_ssm);
++    } else if (self->scan_ssm && self->scan_io) {
++        /* A command (e.g. a frame read) is in flight: closing TLS now would
++         * let its reply be decrypted with a freed session. The scan stops
++         * itself when the reply arrives (or times out), then we finish. */
++        self->deactivate_pending = TRUE;
++        return;
++    }
++    finish_deactivate(img_dev);
++}
++
++static void finish_deactivate(FpImageDevice* img_dev)
++{
 +    FpDevice* dev = FP_DEVICE(img_dev);
++    FPI_DEVICE_GOODIXTLS52XD(img_dev)->deactivate_pending = FALSE;
 +    goodix_reset_state(dev);
 +    GError* error = NULL;
 +    goodix_shutdown_tls(dev, &error);
@@ -2676,11 +5204,146 @@ index 00000000..c30794e0
 +    fpi_image_device_deactivate_complete(img_dev, error);
 +}
 +
++// ---- ENGINE SECTION START ----
++
++static GError* engine_retry(gint status)
++{
++    switch (status) {
++    case GX_ST_RETRY_COVERAGE:
++        return fpi_device_retry_new_msg(FP_DEVICE_RETRY_CENTER_FINGER,
++                                        "Cover the whole sensor with your finger");
++    case GX_ST_RETRY_QUALITY:
++        return fpi_device_retry_new_msg(FP_DEVICE_RETRY_GENERAL,
++                                        "Image quality too low, please try again");
++    case GX_ST_RETRY_SIMILAR:
++        return fpi_device_retry_new_msg(FP_DEVICE_RETRY_CENTER_FINGER,
++                                        "Move your finger slightly between touches");
++    default:
++        return fpi_device_retry_new(FP_DEVICE_RETRY_GENERAL);
++    }
++}
++
++static GError* engine_error(GError* e)
++{
++    GError* out = fpi_device_error_new_msg(FP_DEVICE_ERROR_GENERAL, "%s",
++                                           e ? e->message : "Goodix engine failed");
++    g_clear_error(&e);
++    return out;
++}
++
++static GoodixEngine* get_engine(FpiDeviceGoodixTls52XD* self)
++{
++    if (!self->engine)
++        self->engine = goodix_engine_new();
++    return self->engine;
++}
++
++static gboolean ext_enroll_image(FpImageDevice* img_dev, FpImage* image, gint stage,
++                                 FpPrint* enroll_print, GError** error)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
++    GoodixEngine* engine = get_engine(self);
++    GError* local = NULL;
++    gint count = 0;
++
++    if (!self->n_touch_frames) {
++        *error = fpi_device_retry_new(FP_DEVICE_RETRY_GENERAL);
++        return FALSE;
++    }
++    if (stage == 0 &&
++        goodix_engine_enroll_start(engine, GOODIX52XD_ENROLL_SAMPLES, &local) != GX_ST_OK) {
++        *error = engine_error(local);
++        return FALSE;
++    }
++    gint st = goodix_engine_enroll_add(engine, self->touch_frames, self->n_touch_frames,
++                                       &count, &local);
++    if (st == GX_ST_ERROR) {
++        *error = engine_error(local);
++        return FALSE;
++    }
++    if (st != GX_ST_OK) {
++        *error = engine_retry(st);
++        return FALSE;
++    }
++    if (stage + 1 == fp_device_get_nr_enroll_stages(FP_DEVICE(img_dev))) {
++        g_autoptr(GBytes) t = goodix_engine_enroll_finish(engine, &local);
++        if (!t) {
++            *error = engine_error(local);
++            return FALSE;
++        }
++        GVariant* data = g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE,
++                                                   g_bytes_get_data(t, NULL),
++                                                   g_bytes_get_size(t), 1);
++        g_object_set(enroll_print, "fpi-data", data, NULL);
++        fp_info("Enrolled with the Goodix engine (%zu byte template)", g_bytes_get_size(t));
++    }
++    return TRUE;
++}
++
++static gboolean ext_identify_image(FpImageDevice* img_dev, FpImage* image, GPtrArray* prints,
++                                   FpPrint** match, GError** error)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
++    GError* local = NULL;
++    gint idx = -1;
++
++    *match = NULL;
++    if (!self->n_touch_frames) {
++        *error = fpi_device_retry_new(FP_DEVICE_RETRY_GENERAL);
++        return FALSE;
++    }
++    g_autoptr(GPtrArray) templates = g_ptr_array_new_with_free_func((GDestroyNotify) g_bytes_unref);
++    guint usable = 0;
++    for (guint i = 0; i < prints->len; i++) {
++        FpPrint* p = g_ptr_array_index(prints, i);
++        g_autoptr(GVariant) data = NULL;
++        FpiPrintType type = FPI_PRINT_UNDEFINED;
++        g_object_get(p, "fpi-type", &type, "fpi-data", &data, NULL);
++        GBytes* b = NULL;
++        if (type == FPI_PRINT_RAW && data &&
++            g_variant_is_of_type(data, G_VARIANT_TYPE_BYTESTRING)) {
++            gsize n = 0;
++            const guint8* d = g_variant_get_fixed_array(data, &n, 1);
++            b = g_bytes_new(d, n);
++        }
++        g_ptr_array_add(templates, b);
++        usable += b != NULL;
++    }
++    if (!usable) {
++        /* Only prints from the old image matcher: re-enrol to use them. */
++        fp_warn("No prints enrolled with the Goodix engine; please re-enroll");
++        return TRUE;
++    }
++    gint st = goodix_engine_identify(get_engine(self), self->touch_frames, self->n_touch_frames,
++                                     templates, &idx, &local);
++    if (st == GX_ST_ERROR) {
++        *error = engine_error(local);
++        return FALSE;
++    }
++    if (st != GX_ST_OK) {
++        *error = engine_retry(st);
++        return FALSE;
++    }
++    if (idx >= 0 && (guint) idx < prints->len)
++        *match = g_ptr_array_index(prints, idx);
++    return TRUE;
++}
++
++// ---- ENGINE SECTION END ----
++
 +// ---- DEV SECTION END ----
 +
 +static void fpi_device_goodixtls52xd_init(FpiDeviceGoodixTls52XD* self)
 +{
 +    self->frames = g_slist_alloc();
++}
++
++static void fpi_device_goodixtls52xd_finalize(GObject* obj)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(obj);
++    g_clear_pointer(&self->engine, goodix_engine_free);
++    g_clear_pointer(&self->touch_frames, g_free);
++    G_OBJECT_CLASS(fpi_device_goodixtls52xd_parent_class)->finalize(obj);
 +}
 +
 +static void fpi_device_goodixtls52xd_class_init(
@@ -2710,6 +5373,11 @@ index 00000000..c30794e0
 +  img_dev_class->activate = dev_activate;
 +  img_dev_class->change_state = dev_change_state;
 +  img_dev_class->deactivate = dev_deactivate;
++  img_dev_class->ext_enroll_image = ext_enroll_image;
++  img_dev_class->ext_identify_image = ext_identify_image;
++
++  dev_class->nr_enroll_stages = GOODIX52XD_ENROLL_SAMPLES;
++  G_OBJECT_CLASS(class)->finalize = fpi_device_goodixtls52xd_finalize;
 +
 +  fpi_device_class_auto_initialize_features(dev_class);
 +}
@@ -3352,6 +6020,163 @@ index 00000000..66016aee
 +// This is called only once to deinit the TLS server.
 +// Return TRUE on success, FALSE otherwise and error should be set.
 +gboolean goodix_tls_server_deinit(GoodixTlsServer* self, GError** error);
+diff --git c/libfprint/fp-image-device.c w/libfprint/fp-image-device.c
+index ac88ffd9..e2dee12b 100644
+--- c/libfprint/fp-image-device.c
++++ w/libfprint/fp-image-device.c
+@@ -123,10 +123,13 @@ fp_image_device_start_capture_action (FpDevice *device)
+     {
+       FpPrint *enroll_print = NULL;
+ 
++      FpiPrintType want = FP_IMAGE_DEVICE_GET_CLASS (self)->ext_enroll_image ?
++                          FPI_PRINT_RAW : FPI_PRINT_NBIS;
++
+       fpi_device_get_enroll_data (device, &enroll_print);
+       g_object_get (enroll_print, "fpi-type", &print_type, NULL);
+-      if (print_type != FPI_PRINT_NBIS)
+-        fpi_print_set_type (enroll_print, FPI_PRINT_NBIS);
++      if (print_type != want)
++        fpi_print_set_type (enroll_print, want);
+     }
+ 
+   priv->enroll_stage = 0;
+diff --git c/libfprint/fpi-image-device.c w/libfprint/fpi-image-device.c
+index 87bdc600..ac38a1b0 100644
+--- c/libfprint/fpi-image-device.c
++++ w/libfprint/fpi-image-device.c
+@@ -357,6 +357,82 @@ fpi_image_device_minutiae_detected (GObject *source_object, GAsyncResult *res, g
+     }
+ }
+ 
++/* Matching with the driver's own engine (FpImageDeviceClass ext_*). Runs
++ * from an idle callback, mirroring the asynchronous minutiae path. */
++static gboolean
++fpi_image_device_ext_process (gpointer user_data)
++{
++  g_autoptr(FpImage) image = FP_IMAGE (user_data);
++  FpImageDevice *self = FP_IMAGE_DEVICE (g_object_get_data (G_OBJECT (image), "fpi-ext-device"));
++  FpImageDeviceClass *cls = FP_IMAGE_DEVICE_GET_CLASS (self);
++  FpDevice *device = FP_DEVICE (self);
++  FpImageDevicePrivate *priv = fp_image_device_get_instance_private (self);
++  FpiDeviceAction action = fpi_device_get_current_action (device);
++  GError *error = NULL;
++
++  priv->minutiae_scan_active = FALSE;
++
++  if (g_cancellable_set_error_if_cancelled (fpi_device_get_cancellable (device), &error))
++    {
++      fp_image_device_maybe_complete_action (self, error);
++      fpi_image_device_deactivate (self, TRUE);
++      return G_SOURCE_REMOVE;
++    }
++
++  if (action == FPI_DEVICE_ACTION_ENROLL)
++    {
++      FpPrint *enroll_print;
++
++      fpi_device_get_enroll_data (device, &enroll_print);
++      if (cls->ext_enroll_image (self, image, priv->enroll_stage, enroll_print, &error))
++        priv->enroll_stage += 1;
++      else if (!error || error->domain != FP_DEVICE_RETRY)
++        {
++          if (!error)
++            error = fpi_device_error_new (FP_DEVICE_ERROR_GENERAL);
++          fp_image_device_maybe_complete_action (self, error);
++          fpi_image_device_deactivate (self, TRUE);
++          return G_SOURCE_REMOVE;
++        }
++
++      fpi_device_enroll_progress (device, priv->enroll_stage, NULL, error);
++
++      if (priv->enroll_stage == fp_device_get_nr_enroll_stages (device))
++        {
++          fp_image_device_maybe_complete_action (self, NULL);
++          fpi_image_device_deactivate (self, FALSE);
++        }
++      else
++        {
++          fp_image_device_enroll_maybe_await_finger_on (self);
++        }
++    }
++  else if (action == FPI_DEVICE_ACTION_IDENTIFY)
++    {
++      GPtrArray *templates;
++      FpPrint *match = NULL;
++
++      fpi_device_get_identify_data (device, &templates);
++      if (cls->ext_identify_image (self, image, templates, &match, &error) ||
++          (error && error->domain == FP_DEVICE_RETRY))
++        {
++          fpi_device_identify_report (device, match, NULL, g_steal_pointer (&error));
++        }
++      else if (!error)
++        {
++          error = fpi_device_error_new (FP_DEVICE_ERROR_GENERAL);
++        }
++
++      fp_image_device_maybe_complete_action (self, g_steal_pointer (&error));
++    }
++  else
++    {
++      g_assert_not_reached ();
++    }
++
++  return G_SOURCE_REMOVE;
++}
++
+ /*********************************************************/
+ /* Private API */
+ 
+@@ -483,6 +559,16 @@ fpi_image_device_image_captured (FpImageDevice *self, FpImage *image)
+ 
+   priv->minutiae_scan_active = TRUE;
+ 
++  if (action != FPI_DEVICE_ACTION_CAPTURE &&
++      FP_IMAGE_DEVICE_GET_CLASS (self)->ext_enroll_image &&
++      FP_IMAGE_DEVICE_GET_CLASS (self)->ext_identify_image)
++    {
++      g_object_set_data (G_OBJECT (image), "fpi-ext-device", self);
++      g_idle_add (fpi_image_device_ext_process, image);
++      fp_image_device_change_state (self, FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF);
++      return;
++    }
++
+   /* XXX: We also detect minutiae in capture mode, we solely do this
+    *      to normalize the image which will happen as a by-product. */
+   fp_image_detect_minutiae (image,
+diff --git c/libfprint/fpi-image-device.h w/libfprint/fpi-image-device.h
+index 71472dbb..5e2962ce 100644
+--- c/libfprint/fpi-image-device.h
++++ w/libfprint/fpi-image-device.h
+@@ -114,6 +114,28 @@ struct _FpImageDeviceClass
+   void          (*change_state) (FpImageDevice      *dev,
+                                  FpiImageDeviceState state);
+   void          (*deactivate)   (FpImageDevice *dev);
++
++  /* Optional: match with the driver's own engine instead of NBIS. When
++   * both are set, no minutiae are extracted and enrolled prints are of
++   * type FPI_PRINT_RAW, holding whatever the driver stores in "fpi-data".
++   *
++   * ext_enroll_image: add one capture as enroll stage @stage. Return TRUE
++   *   if the sample was accepted; on the last stage, fill @enroll_print.
++   *   Return FALSE with an FP_DEVICE_RETRY error to ask for another touch,
++   *   or with any other error to abort the enrollment.
++   * ext_identify_image: match one capture against @templates. Return TRUE
++   *   and set *@match to the matching template or NULL; FALSE with an
++   *   error as above. */
++  gboolean      (*ext_enroll_image)   (FpImageDevice *dev,
++                                       FpImage       *image,
++                                       gint           stage,
++                                       FpPrint       *enroll_print,
++                                       GError       **error);
++  gboolean      (*ext_identify_image) (FpImageDevice *dev,
++                                       FpImage       *image,
++                                       GPtrArray     *templates,
++                                       FpPrint      **match,
++                                       GError       **error);
+ };
+ 
+ void fpi_image_device_set_bz3_threshold (FpImageDevice *self,
 diff --git c/libfprint/fprint-list-udev-hwdb.c w/libfprint/fprint-list-udev-hwdb.c
 index 539f3e69..e49138ea 100644
 --- c/libfprint/fprint-list-udev-hwdb.c
@@ -3365,18 +6190,19 @@ index 539f3e69..e49138ea 100644
    { .vid = 0x27c6, .pid = 0x530c },
    { .vid = 0x27c6, .pid = 0x532d },
 diff --git c/libfprint/meson.build w/libfprint/meson.build
-index f11533ca..913a53a5 100644
+index f11533ca..6d8922be 100644
 --- c/libfprint/meson.build
 +++ w/libfprint/meson.build
-@@ -139,6 +139,7 @@ driver_sources = {
+@@ -139,6 +139,8 @@ driver_sources = {
      'focaltech_moc' : files('drivers/focaltech_moc/focaltech_moc.c'),
      'mafpmoc' : files('drivers/mafpmoc/mafpmoc.c'),
      'secugen' : files('drivers/secugen.c'),
-+    'goodixtls52xd' : files('drivers/goodixtls/goodix52xd.c'),
++    'goodixtls52xd' : files('drivers/goodixtls/goodix52xd.c',
++                            'drivers/goodixtls/goodix52xd-engine.c'),
  }
  
  helper_sources = {
-@@ -146,6 +147,11 @@ helper_sources = {
+@@ -146,13 +148,35 @@ helper_sources = {
      'aesx660': files('drivers/aesx660.c'),
      'aes3k': files('drivers/aes3k.c'),
      'openssl': files(),
@@ -3388,6 +6214,31 @@ index f11533ca..913a53a5 100644
      'pixman': files(),
      'udev': files(),
      'virtual': files('drivers/virtual-device-listener.c'),
+ }
+ 
+ drivers_sources = []
+-drivers_cflags = []
++
++# goodixtls52xd matches with Goodix's own algorithm, run by a helper that
++# loads the Windows driver's engine DLL (copied from this machine's Windows
++# install; nothing of Goodix's is shipped). x86_64 only.
++goodix_engine_helper_path = get_option('prefix') / get_option('libexecdir') / 'goodix-engine-helper'
++if 'goodixtls52xd' in drivers and host_machine.cpu_family() == 'x86_64'
++    executable('goodix-engine-helper',
++        'drivers/goodixtls/engine/gx-helper.c',
++        'drivers/goodixtls/engine/peloader.c',
++        'drivers/goodixtls/engine/winapi.c',
++        c_args: ['-Wno-unused-parameter', '-Wno-missing-prototypes', '-Wno-missing-declarations',
++                 '-Wno-pedantic', '-Wno-cast-function-type', '-Wno-format-nonliteral',
++                 '-fno-strict-aliasing'],
++        dependencies: [dependency('threads'), cc.find_library('m', required: false)],
++        install: true,
++        install_dir: get_option('libexecdir'))
++endif
++drivers_cflags = ['-DGOODIX_ENGINE_HELPER_PATH="' + goodix_engine_helper_path + '"']
+ foreach driver: drivers
+     drivers_sources += driver_sources[driver]
+ endforeach
 diff --git c/meson.build w/meson.build
 index ab09dc1d..0def97f6 100644
 --- c/meson.build
