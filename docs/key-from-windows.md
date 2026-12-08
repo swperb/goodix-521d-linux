@@ -25,8 +25,27 @@ fprintd-list "$USER"
 
 ## 2. Recover the key in Windows
 
-The key exists only inside the Goodix Windows driver, and only after the
-sensor has been used once since boot. It was recovered on the GA503QR like this
+The key exists only inside the Goodix Windows driver, and only while the sensor
+is in use. (Fully-offline recovery from Linux was investigated and is not
+possible for this sensor — see [goodix-engine.md](goodix-engine.md) — so this
+one step on Windows is required.)
+
+**One step (recommended).** Boot Windows, then in an **Administrator**
+PowerShell on the laptop:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\fp-recover-key.ps1 -Hash <sensor-sha256>
+```
+
+`<sensor-sha256>` is the hash your Linux driver printed when enrolment failed
+("This sensor uses a device-specific TLS key (SHA-256 …)"); it defaults to the
+GA503QR's. Tap the sensor repeatedly while it runs. It full-dumps the Goodix
+driver host with the built-in `comsvcs` MiniDump (no downloads), finds the
+32-byte value whose SHA-256 matches, writes it to `C:\newos-fp\psk.hex`, and
+deletes the dumps. Copy `psk.hex` to Linux and run
+`sudo linux/goodix-psk/goodix-psk-import --file psk.hex`.
+
+The manual sequence below is what that script automates, kept for reference
 (details in [fingerprint-key-recovery.md](fingerprint-key-recovery.md)):
 
 1. Boot Windows and sign in with your fingerprint, so the driver has opened its
