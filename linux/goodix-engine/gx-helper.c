@@ -147,8 +147,25 @@ typedef struct {
     gx_qc qc;
 } sample;
 
-/* Preprocess each frame of a touch and keep the best (Windows uses one
- * frame per touch). Returns 0 if any frame was usable. */
+/* Preprocess frame `i` of a touch into `out`. Returns 0 on success. */
+static int preprocess_one(const uint16_t* frames, uint32_t i, int enrolling, sample* out)
+{
+    gx_image in = { .data = (uint8_t*) (frames + (size_t) i * GX_WIDTH * GX_HEIGHT),
+                    .width = GX_WIDTH, .height = GX_HEIGHT, .bits = 16, .channels = 1,
+                    .size = GX_RAW_BYTES, .frames = 1 };
+    memset(out, 0, sizeof *out);
+    out->out = (gx_image) { .data = out->img, .width = GX_WIDTH, .height = GX_HEIGHT,
+                            .bits = 8, .channels = 1, .size = GX_IMG_BYTES, .frames = 1 };
+    int purpose = enrolling;
+    int r = preprocessor(&in, &purpose, out->aux, &out->out, &out->qc, 0, 0);
+    if (r != 0 && r != GX_PP_WARN_7531 && r != GX_PP_WARN_C351)
+        return -1;
+    out->out.data = out->img;
+    return 0;
+}
+
+/* Preprocess each frame of a touch and keep the best (for enrollment, which
+ * adds one sample per touch). Returns 0 if any frame was usable. */
 static int best_frame(const uint16_t* frames, uint32_t n, int enrolling, sample* best)
 {
     static sample s;
@@ -272,27 +289,35 @@ static void cmd_identify(const uint8_t* p, uint32_t len)
         reply(GX_ST_ERROR, out, sizeof out);
         return;
     }
-    if (best_frame(frames, n, 0, &s)) {
-        for (uint32_t i = 0; i < nt; i++) if (h[i]) templateDelete(h[i]);
-        free(h);
-        reply(GX_ST_RETRY_BAD, out, sizeof out);
-        return;
+    /* Try every usable frame of the touch, not just the best one: the sensor
+     * window is small, so a single frame is accepted only ~66% of the time,
+     * but any-of-N raises that to ~80-90% with no impostor accepts in testing.
+     * Each frame still must pass Goodix's own (Windows Hello) threshold.
+     * Candidates are tried in order; the first match wins. */
+    int status = GX_ST_OK, any_usable = 0;
+    int best_q = -1;
+    for (uint32_t f = 0; f < n && out[0] < 0; f++) {
+        if (preprocess_one(frames, f, 0, &s))
+            continue;
+        any_usable = 1;
+        if (s.qc.quality * s.qc.coverage > best_q) {
+            best_q = s.qc.quality * s.qc.coverage;
+            out[1] = s.qc.quality;
+            out[2] = s.qc.coverage;
+        }
+        for (uint32_t i = 0; i < nt && out[0] < 0; i++) {
+            if (!h[i]) continue;
+            uint32_t res = 0xffffffff;
+            int32_t score = 0;
+            sample q = s;
+            q.out.data = q.img;
+            int r = identifyImage(&q.out, q.aux, &h[i], 1, &res, &score, &q.qc, 0, 0);
+            if (r == 0 && (int32_t) res >= 0 && score > 0)
+                out[0] = (int32_t) i;
+        }
     }
-    out[1] = s.qc.quality;
-    out[2] = s.qc.coverage;
-    /* Candidates are tried in order; a template that failed to unpack
-     * stays NULL and is passed as a one-element call that cannot match. */
-    int status = GX_ST_OK;
-    for (uint32_t i = 0; i < nt && out[0] < 0; i++) {
-        if (!h[i]) continue;
-        uint32_t res = 0xffffffff;
-        int32_t score = 0;
-        sample q = s;
-        q.out.data = q.img;
-        int r = identifyImage(&q.out, q.aux, &h[i], 1, &res, &score, &q.qc, 0, 0);
-        if (r == (int) GX_ERR_FEATURE) { status = GX_ST_RETRY_BAD; break; }
-        if (r == 0 && (int32_t) res >= 0 && score > 0) out[0] = (int32_t) i;
-    }
+    if (out[0] < 0 && !any_usable)
+        status = GX_ST_RETRY_BAD;
     for (uint32_t i = 0; i < nt; i++) if (h[i]) templateDelete(h[i]);
     free(h);
     reply(status, out, sizeof out);

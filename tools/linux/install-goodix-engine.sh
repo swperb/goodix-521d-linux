@@ -27,5 +27,5 @@ systemctl stop fprintd.service || true
 echo
 echo "Installed. Now, as your user (no sudo):"
 echo "  fprintd-delete $SUDO_USER     # old prints from the previous matcher"
-echo "  fprintd-enroll                # right index, about 16 touches"
+echo "  fprintd-enroll                # right index, about 18 touches"
 echo "  fprintd-verify"

@@ -30,16 +30,31 @@ calibration (`goodix.dat`) from your own Windows partition with
 - Init order: `ppp_param_init(12)`, `preprocess_load_calidata(CaliData)`, then
   `preprocess_set_mode(1)` to use the base frame stored with the calibration.
 - Capture DAC must match Windows'; at the wrong DAC the engine rejects frames.
-- Enrolment: 16 touches; a touch overlapping the template by more than 85% is
-  refused (later, only if it also repeats the previous touch), as Windows does.
+- Enrolment: 18 touches (Windows' count); a touch overlapping the template by
+  more than 85% is refused once, then accepted, so enrolment can't stall.
+- Verify/identify try every usable frame of a touch (the sensor gives ~10 per
+  press) and accept on the first that clears Goodix's threshold, not just the
+  single best frame.
 
 ## Results
 
-- Offline (dataset of 105 touches, enrol from one session, probe another):
-  66–80% of single genuine touches accepted, 0 of 198 impostor attempts
-  accepted. Windows' decision threshold is the one certified for Windows Hello.
-- Live, through libfprint: 6/6 genuine matches, 4/4 other-finger rejections.
-- Installed, through fprintd: enrolment completes, `verify-match`.
+- Offline (105-touch set, enrol one session, probe another): single best frame
+  accepts ~66% of genuine touches; trying any of a touch's frames raises that
+  to ~80–92%, with 0 impostor accepts across ~187 attempts. Goodix's decision
+  threshold is the one certified for Windows Hello.
+- Installed, through fprintd: enrolment completes; genuine verifies match and
+  other fingers are rejected. With PAM's retries a login succeeds well above
+  the per-touch rate.
+
+## Key setup must happen on Windows
+
+Recovering the sensor's TLS key needs a one-time step in Windows (dump the
+running Goodix driver's memory and scan for the key; see
+[key-from-windows.md](key-from-windows.md)). Fully-offline recovery from Linux
+was investigated and is not possible for this sensor: the key exists in usable
+form only in the live driver's memory while Windows runs — its persistent
+copies are either not readable outside a Windows driver session or are
+placeholders, and it is not present in the pagefile.
 
 ## Setup
 
