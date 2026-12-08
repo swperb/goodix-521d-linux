@@ -2220,10 +2220,10 @@ index 00000000..55411d41
 +};
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
-index 00000000..f504d313
+index 00000000..c190dbee
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix.c
-@@ -0,0 +1,1427 @@
+@@ -0,0 +1,1446 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -3273,7 +3273,26 @@ index 00000000..f504d313
 +  g_usb_device_release_interface(usb, class->interface, 0, NULL);
 +  if (!g_usb_device_reset(usb, error))
 +    return FALSE;
-+  return g_usb_device_claim_interface(usb, class->interface, 0, error);
++  if (!g_usb_device_claim_interface(usb, class->interface, 0, error))
++    return FALSE;
++
++  /* The reset re-enumerates the device; give it a moment to settle, then
++   * drain any stale bytes the cut-off session left in the IN endpoint.
++   * Without this the next activation reads a leftover reply instead of its
++   * own and desyncs ("Invalid ACK ...") and times out. */
++  g_usleep(250000);
++  g_autofree guint8* buf = g_malloc(GOODIX_EP_IN_MAX_BUF_SIZE);
++  for (int i = 0; i < 16; i++) {
++    gsize got = 0;
++    g_autoptr(GError) drain = NULL;
++    if (!g_usb_device_bulk_transfer(usb, class->ep_in, buf,
++                                    GOODIX_EP_IN_MAX_BUF_SIZE, &got, 60,
++                                    NULL, &drain))
++      break; /* timeout/empty: endpoint drained */
++    if (got == 0)
++      break;
++  }
++  return TRUE;
 +}
 +
 +// ---- DEV SECTION END ----
@@ -4186,10 +4205,10 @@ index 00000000..c0ce0703
 +                            GPtrArray* templates, gint* match, GError** error);
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
 new file mode 100644
-index 00000000..4bbde9c1
+index 00000000..ddb7a52c
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.c
-@@ -0,0 +1,1317 @@
+@@ -0,0 +1,1323 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -4575,6 +4594,12 @@ index 00000000..4bbde9c1
 +static void activate_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
 +{
 +    G_DEBUG_HERE();
++    /* Test hook: GOODIX_TEST_FAIL_ACTIVATION forces the first activation to
++     * fail once, to exercise the reset-and-retry path on real hardware. */
++    if (!error && !FPI_DEVICE_GOODIXTLS52XD(dev)->activate_retried &&
++        g_getenv("GOODIX_TEST_FAIL_ACTIVATION"))
++        error = fpi_device_error_new_msg(FP_DEVICE_ERROR_GENERAL,
++                                         "forced activation failure (test hook)");
 +    if (!error)
 +        goodix_tls(dev, tls_activation_complete, NULL);
 +    else if (activate_retry(dev, error)) {
