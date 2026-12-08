@@ -20,7 +20,7 @@ pacman -U --noconfirm "$PKG"
 ENGINE=/var/lib/fprint/goodix-engine
 install -d -m 700 -o root -g root "$ENGINE"
 install -m 600 -o root -g root "$C"/winblob/GoodixEngineAdapter.dll "$C"/winblob/goodix.dat "$ENGINE"/
-sha256sum "$ENGINE"/*
+sha256sum "$ENGINE"/GoodixEngineAdapter.dll "$ENGINE"/goodix.dat
 
 # fprintd is started on demand over D-Bus; stopping it is enough.
 systemctl stop fprintd.service || true

@@ -368,10 +368,10 @@ index 00000000..2081226c
 +#define GX_FRAME_PIXELS (64 * 80)
 diff --git c/libfprint/drivers/goodixtls/engine/gx-helper.c w/libfprint/drivers/goodixtls/engine/gx-helper.c
 new file mode 100644
-index 00000000..f8f9bfbd
+index 00000000..27f58dc4
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/gx-helper.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,349 @@
 +/* goodix-engine-helper: runs Goodix's fingerprint algorithm (from the
 + * Windows driver's GoodixEngineAdapter.dll, loaded with our own PE loader)
 + * in its own process for libfprint's goodixtls52xd driver.
@@ -580,15 +580,16 @@ index 00000000..f8f9bfbd
 +    int status = GX_ST_OK;
 +    if (r != 0) {
 +        status = GX_ST_RETRY_BAD;
-+    } else if (session->count > 1 && similar_in_a_row < 2 &&
++    } else if (session->count > 1 && similar_in_a_row < 1 &&
 +               session->overlap_tmpl > GX_WIN_MAX_OVERLAY &&
 +               (session->count < 6 || session->overlap_prev > GX_WIN_MAX_PREOVERLAY)) {
 +        /* Same spot as before: roll the sample back and ask the user to
 +         * move the finger, as Windows does (early on: any big overlap with
 +         * the template; later, when the small sensor is mostly covered,
-+         * only if it also repeats the previous touch). After two such
-+         * refusals in a row the next touch is taken anyway, so enrolment
-+         * can't stall. */
++         * only if it also repeats the previous touch). After a refusal
++         * the next touch is taken anyway: on this small sensor, refusing
++         * more just makes enrolment tedious (about half of all touches in
++         * testing) without improving the template much. */
 +        enrolDeleteImage(session);
 +        status = GX_ST_RETRY_SIMILAR;
 +    }
@@ -2165,10 +2166,10 @@ index 00000000..55411d41
 +};
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
-index 00000000..7e8cfdca
+index 00000000..f504d313
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix.c
-@@ -0,0 +1,1394 @@
+@@ -0,0 +1,1427 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -2226,6 +2227,7 @@ index 00000000..7e8cfdca
 +
 +    GCancellable* transfer_cancel_tkn;
 +    gboolean inited;
++    guint read_gen; /* bumped by goodix_dev_recover(): stale reads stop */
 +
 +    /* TLS pre-shared key for this sensor, set by the model driver once it has
 +     * checked it against the hash the sensor reports. */
@@ -2525,8 +2527,14 @@ index 00000000..7e8cfdca
 +    FpiDeviceGoodixTlsPrivate* priv =
 +        fpi_device_goodixtls_get_instance_private(self);
 +
++    if (GPOINTER_TO_UINT(user_data) != priv->read_gen) {
++        /* A read loop from before goodix_dev_recover(): let it end. */
++        g_clear_error(&error);
++        return;
++    }
 +    if (g_cancellable_is_cancelled(priv->transfer_cancel_tkn)) {
 +        fp_dbg("transfer cancelled, aborting read loop...");
++        g_clear_error(&error);
 +        return;
 +    }
 +  if (error) {
@@ -2589,7 +2597,7 @@ index 00000000..7e8cfdca
 +                                GOODIX_EP_IN_MAX_BUF_SIZE);
 +
 +    fpi_usb_transfer_submit(transfer, 0, priv->transfer_cancel_tkn,
-+                            goodix_receive_data_cb, NULL);
++                            goodix_receive_data_cb, GUINT_TO_POINTER(priv->read_gen));
 +}
 +
 +// ---- GOODIX RECEIVE SECTION END ----
@@ -3188,6 +3196,32 @@ index 00000000..7e8cfdca
 +                                        class->interface, 0, error);
 +}
 +
++/* Bring back a sensor that stopped answering (e.g. its last session was cut
++ * off mid-command): drop all state, reset it over USB and claim it again.
++ * The caller then runs its activation from the start. */
++gboolean goodix_dev_recover(FpDevice *dev, GError **error) {
++  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
++  FpiDeviceGoodixTlsClass *class = FPI_DEVICE_GOODIXTLS_GET_CLASS(self);
++  FpiDeviceGoodixTlsPrivate *priv =
++      fpi_device_goodixtls_get_instance_private(self);
++  GUsbDevice *usb = fpi_device_get_usb_device(dev);
++
++  priv->read_gen++;
++  g_cancellable_cancel(priv->transfer_cancel_tkn);
++  g_clear_object(&priv->transfer_cancel_tkn);
++  priv->transfer_cancel_tkn = g_cancellable_new();
++  goodix_shutdown_tls(dev, NULL);
++  goodix_reset_state(dev);
++  g_clear_pointer(&priv->data, g_free);
++  priv->length = 0;
++  priv->inited = FALSE;
++
++  g_usb_device_release_interface(usb, class->interface, 0, NULL);
++  if (!g_usb_device_reset(usb, error))
++    return FALSE;
++  return g_usb_device_claim_interface(usb, class->interface, 0, error);
++}
++
 +// ---- DEV SECTION END ----
 +
 +// -----------------------------------------------------------------------------
@@ -3565,10 +3599,10 @@ index 00000000..7e8cfdca
 +}
 diff --git c/libfprint/drivers/goodixtls/goodix.h w/libfprint/drivers/goodixtls/goodix.h
 new file mode 100644
-index 00000000..129f2be6
+index 00000000..7f0eb969
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix.h
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,268 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -3792,6 +3826,8 @@ index 00000000..129f2be6
 +gboolean goodix_dev_deinit(FpDevice *dev, GError **error);
 +
 +void goodix_reset_state(FpDevice* dev);
++
++gboolean goodix_dev_recover(FpDevice *dev, GError **error);
 +
 +// ---- DEV SECTION END ----
 +
@@ -4096,10 +4132,10 @@ index 00000000..c0ce0703
 +                            GPtrArray* templates, gint* match, GError** error);
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
 new file mode 100644
-index 00000000..41f8eb97
+index 00000000..7433b4ad
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.c
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1317 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -4174,6 +4210,7 @@ index 00000000..41f8eb97
 +  FpiSsm* scan_ssm;      /* running scan, if any */
 +  gboolean scan_delayed; /* scan_ssm is waiting on a timer */
 +  gboolean deactivating;
++  gboolean activate_retried;   /* already reset the sensor once this time */
 +  gboolean scan_io;            /* a sensor command of the scan is in flight */
 +  gboolean deactivate_pending; /* finish deactivating when the scan stops */
 +};
@@ -4382,6 +4419,7 @@ index 00000000..41f8eb97
 +        return;
 +    }
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    free(self->otp);
 +    self->otp = malloc(64);
 +    memcpy(self->otp, data, 64);
 +    {
@@ -4439,16 +4477,45 @@ index 00000000..41f8eb97
 +    }
 +}
 +
++static void activate_complete(FpiSsm* ssm, FpDevice* dev, GError* error);
++
++/* The sensor can stop answering if its last session was cut off (a killed
++ * process, a crash, suspend at the wrong moment). Reset it over USB and
++ * run the activation again, once. Returns TRUE if a retry was started. */
++static gboolean activate_retry(FpDevice* dev, const GError* why)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    g_autoptr(GError) err = NULL;
++
++    if (self->activate_retried)
++        return FALSE;
++    self->activate_retried = TRUE;
++    fp_warn("Sensor not responding (%s); resetting it and retrying", why->message);
++    if (!goodix_dev_recover(dev, &err)) {
++        fp_warn("Sensor reset failed: %s", err->message);
++        return FALSE;
++    }
++    fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
++                  activate_complete);
++    return TRUE;
++}
++
 +static void tls_activation_complete(FpDevice* dev, gpointer user_data,
 +                                    GError* error)
 +{
-+    if (error) {
-+        fp_err("failed to complete tls activation: %s", error->message);
-+        return;
-+    }
 +    FpImageDevice* image_dev = FP_IMAGE_DEVICE(dev);
 +
-+    fpi_image_device_activate_complete(image_dev, error);
++    if (error) {
++        fp_err("failed to complete tls activation: %s", error->message);
++        if (activate_retry(dev, error)) {
++            g_error_free(error);
++            return;
++        }
++        fpi_image_device_activate_complete(image_dev, error);
++        return;
++    }
++    FPI_DEVICE_GOODIXTLS52XD(dev)->activate_retried = FALSE;
++    fpi_image_device_activate_complete(image_dev, NULL);
 +}
 +
 +static void activate_complete(FpiSsm* ssm, FpDevice* dev, GError* error)
@@ -4456,6 +4523,9 @@ index 00000000..41f8eb97
 +    G_DEBUG_HERE();
 +    if (!error)
 +        goodix_tls(dev, tls_activation_complete, NULL);
++    else if (activate_retry(dev, error)) {
++        g_error_free(error);
++    }
 +    else {
 +        fp_err("failed during activation: %s (code: %d)", error->message,
 +               error->code);
@@ -4760,7 +4830,7 @@ index 00000000..41f8eb97
 +        for (int i = 0; i < N; i++)
 +            img[i] -= bg[i];
 +    } else {
-+        fp_warn("No background at %s: matching will be poor", GOODIX52XD_BACKGROUND_FILE);
++        fp_dbg("No background at %s (only used without the Goodix engine)", GOODIX52XD_BACKGROUND_FILE);
 +    }
 +
 +    /* 3. High-pass. */
@@ -5150,6 +5220,7 @@ index 00000000..41f8eb97
 +static void dev_activate(FpImageDevice *img_dev) {
 +    FpDevice* dev = FP_DEVICE(img_dev);
 +    FPI_DEVICE_GOODIXTLS52XD(img_dev)->deactivating = FALSE;
++    FPI_DEVICE_GOODIXTLS52XD(img_dev)->activate_retried = FALSE;
 +
 +    fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
 +                  activate_complete);
@@ -5343,6 +5414,7 @@ index 00000000..41f8eb97
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(obj);
 +    g_clear_pointer(&self->engine, goodix_engine_free);
 +    g_clear_pointer(&self->touch_frames, g_free);
++    g_clear_pointer(&self->otp, free);
 +    G_OBJECT_CLASS(fpi_device_goodixtls52xd_parent_class)->finalize(obj);
 +}
 +

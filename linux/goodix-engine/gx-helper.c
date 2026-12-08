@@ -206,15 +206,16 @@ static void cmd_enroll_add(const uint8_t* p, uint32_t len)
     int status = GX_ST_OK;
     if (r != 0) {
         status = GX_ST_RETRY_BAD;
-    } else if (session->count > 1 && similar_in_a_row < 2 &&
+    } else if (session->count > 1 && similar_in_a_row < 1 &&
                session->overlap_tmpl > GX_WIN_MAX_OVERLAY &&
                (session->count < 6 || session->overlap_prev > GX_WIN_MAX_PREOVERLAY)) {
         /* Same spot as before: roll the sample back and ask the user to
          * move the finger, as Windows does (early on: any big overlap with
          * the template; later, when the small sensor is mostly covered,
-         * only if it also repeats the previous touch). After two such
-         * refusals in a row the next touch is taken anyway, so enrolment
-         * can't stall. */
+         * only if it also repeats the previous touch). After a refusal
+         * the next touch is taken anyway: on this small sensor, refusing
+         * more just makes enrolment tedious (about half of all touches in
+         * testing) without improving the template much. */
         enrolDeleteImage(session);
         status = GX_ST_RETRY_SIMILAR;
     }
