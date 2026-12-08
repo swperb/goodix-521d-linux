@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Check that the engine accepts this laptop's Windows calibration:
  *   cali-test GoodixEngineAdapter.dll CaliData.bin [sensor_type] [shift] */
 #include "peloader.h"

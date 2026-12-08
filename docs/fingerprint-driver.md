@@ -1,5 +1,11 @@
 # Fingerprint driver (Goodix 27c6:521d) — plan & status
 
+> **Historical — early plan, pre-implementation.** Kept for the design record.
+> The current, accurate picture is in the [README](../README.md) and
+> [goodix-engine.md](goodix-engine.md). Some names and paths below (e.g.
+> `newos`, `system/crates/…`) predate this repo's layout, and matching is now
+> done by Goodix's engine, not libfprint's matcher.
+
 The driver that turns the recovered device key + the sensor protocol into
 working fingerprint login. Milestone 4.
 

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Offline evaluation of Goodix's own algorithm on captured touches.
  *
  *   gxlab DLL CALIDATA BASE ENROLL_N LIST

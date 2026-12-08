@@ -1,5 +1,9 @@
 # Fingerprint sensor: working out of the box
 
+> **Historical — early goal/status (2026-11-17), before the driver worked.**
+> Kept for the record; see the [README](../README.md) and
+> [goodix-engine.md](goodix-engine.md) for the current state.
+
 **Goal:** On first boot, the sensor is detected automatically and the setup screen offers
 "Add your fingerprint". After that, it unlocks the login screen, the lock screen and
 admin prompts, just like Windows Hello.

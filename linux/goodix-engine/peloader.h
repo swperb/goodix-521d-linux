@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Minimal PE32+ loader: maps a Windows x64 DLL into a Linux process and
  * resolves its imports against our own implementations (winapi.c). No Wine.
  * Only what one self-contained DLL needs: sections, base relocations,

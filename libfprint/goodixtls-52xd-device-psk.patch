@@ -24,10 +24,11 @@ index 104ce5e6..c5c266de 100644
  usb:v27C6p532D*
 diff --git c/libfprint/drivers/goodixtls/engine/goodix_alg.h w/libfprint/drivers/goodixtls/engine/goodix_alg.h
 new file mode 100644
-index 00000000..9c2ab65d
+index 00000000..dc4ff076
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/goodix_alg.h
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,317 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * goodix_alg.h - calling convention for the Goodix "Milan_v_3.01.09.11"
 + * fingerprint algorithm exported by GoodixEngineAdapter.dll (x64, MS ABI).
@@ -344,12 +345,14 @@ index 00000000..9c2ab65d
 +#define GX_BLK_BROKEN_B        0x1aeac  /* u32                                             */
 +
 +#endif /* GOODIX_ALG_H */
+\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/engine/gx-helper-proto.h w/libfprint/drivers/goodixtls/engine/gx-helper-proto.h
 new file mode 100644
-index 00000000..2081226c
+index 00000000..008657c0
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/gx-helper-proto.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* Protocol between libfprint's goodixtls52xd driver and goodix-engine-helper.
 + * See gx-helper.c for the message layout. Shared by both sides. */
 +#pragma once
@@ -372,12 +375,14 @@ index 00000000..2081226c
 +};
 +
 +#define GX_FRAME_PIXELS (64 * 80)
+\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/engine/gx-helper.c w/libfprint/drivers/goodixtls/engine/gx-helper.c
 new file mode 100644
-index 00000000..722bc503
+index 00000000..a0bfaf4c
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/gx-helper.c
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,398 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* goodix-engine-helper: runs Goodix's fingerprint algorithm (from the
 + * Windows driver's GoodixEngineAdapter.dll, loaded with our own PE loader)
 + * in its own process for libfprint's goodixtls52xd driver.
@@ -775,12 +780,14 @@ index 00000000..722bc503
 +        free(p);
 +    }
 +}
+\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/engine/peloader.c w/libfprint/drivers/goodixtls/engine/peloader.c
 new file mode 100644
-index 00000000..61742570
+index 00000000..0b6b6c96
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/peloader.c
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,370 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* Minimal PE32+ loader. See peloader.h. */
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -1150,12 +1157,14 @@ index 00000000..61742570
 +    win_log("DllMain(PROCESS_ATTACH) = %d", r);
 +    return r ? 0 : -1;
 +}
+\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/engine/peloader.h w/libfprint/drivers/goodixtls/engine/peloader.h
 new file mode 100644
-index 00000000..eb33a287
+index 00000000..55baab92
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/peloader.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* Minimal PE32+ loader: maps a Windows x64 DLL into a Linux process and
 + * resolves its imports against our own implementations (winapi.c). No Wine.
 + * Only what one self-contained DLL needs: sections, base relocations,
@@ -1201,12 +1210,14 @@ index 00000000..eb33a287
 +/* Logging (GOODIX_ENGINE_DEBUG=1 for chatter). */
 +extern int win_debug;
 +void win_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/engine/winapi.c w/libfprint/drivers/goodixtls/engine/winapi.c
 new file mode 100644
-index 00000000..55411d41
+index 00000000..80aabcd3
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/winapi.c
-@@ -0,0 +1,1011 @@
+@@ -0,0 +1,1012 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* The Windows functions GoodixEngineAdapter.dll imports, implemented on
 + * Linux with the Windows x64 calling convention. Everything the engine does
 + * with files is confined to a data directory (GOODIX_ENGINE_ROOT, default
@@ -2218,6 +2229,7 @@ index 00000000..55411d41
 +    E(realloc), E(free), E(malloc), E(calloc), E(atol),
 +    { NULL, NULL, NULL },
 +};
+\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
 index 00000000..c190dbee

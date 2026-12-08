@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * goodix_alg.h - calling convention for the Goodix "Milan_v_3.01.09.11"
  * fingerprint algorithm exported by GoodixEngineAdapter.dll (x64, MS ABI).

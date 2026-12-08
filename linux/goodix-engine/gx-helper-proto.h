@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Protocol between libfprint's goodixtls52xd driver and goodix-engine-helper.
  * See gx-helper.c for the message layout. Shared by both sides. */
 #pragma once

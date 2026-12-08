@@ -9,6 +9,11 @@ the all-zero TLS key, which breaks Windows Hello and can brick the sensor. This
 work uses **the key the sensor already has** instead, so both operating systems
 keep working, and it never writes to the sensor's key storage.
 
+Enrol and verify now work through stock `fprintd`, using Goodix's own matcher
+run on Linux without Wine. Everything is opt-in and needs files copied from
+your own Windows install; nothing of Goodix's is redistributed. Maintainers
+evaluating this for Omarchy: see **[docs/for-omarchy.md](docs/for-omarchy.md)**.
+
 ## Status
 
 | Part | State |
@@ -39,9 +44,11 @@ keep working, and it never writes to the sensor's key storage.
 | [docs/goodix-engine.md](docs/goodix-engine.md) | Running that matcher on Linux: loader, helper, libfprint hook, setup |
 | [linux/goodix-engine/](linux/goodix-engine/) | The PE loader, the Windows API it provides, the helper, and offline test tools |
 | [docs/fingerprint-key-recovery.md](docs/fingerprint-key-recovery.md) | How the GA503QR key was recovered |
+| [docs/image-quality.md](docs/image-quality.md) | Why open matchers fall short on this sensor's images |
+| [docs/for-omarchy.md](docs/for-omarchy.md) | Maintainer-facing summary: upstreaming, security, open questions |
 | [goodix-protocol/](goodix-protocol/) | Rust crate for the wire protocol, tested against captured bytes |
-| [windows/](windows/) | Windows-side capture, dump, key-scan and unseal scripts |
-| [tools/linux/](tools/linux/) | Raw-frame capture scripts, offline matcher evaluation, and the NBIS harness |
+| [windows/](windows/) | Windows-side key recovery (`fp-recover-key.ps1`) and capture scripts |
+| [tools/linux/](tools/linux/) | Setup/test scripts and research tools ([its README](tools/linux/README.md) maps which is which) |
 
 ## Install (Arch / Omarchy)
 
@@ -58,6 +65,22 @@ sudo tools/linux/fetch-goodix-engine.sh   # installs into /var/lib/fprint/goodix
 fprintd-enroll
 fprintd-verify
 ```
+
+Fingerprint login (sudo, polkit, lock screen) is left off until you trust it;
+turn it on with `omarchy setup security fingerprint`.
+
+## Build and test
+
+```bash
+cd libfprint && makepkg -si          # build + install libfprint-git with the patch
+meson test -C build                  # libfprint's own suite (run in the makepkg build dir)
+```
+
+The matcher can be exercised offline, with no sensor, against a captured touch
+set using `linux/goodix-engine/gxeval.c` (genuine/impostor accept rates per
+strategy) — see [docs/goodix-engine.md](docs/goodix-engine.md). To try driver
+changes from the build tree without installing, use
+`tools/linux/live-engine-test.sh`.
 
 ## What the patch changes in the community driver
 
@@ -76,3 +99,12 @@ Based on `goodixtls` from [infinytum/libfprint](https://github.com/infinytum/lib
 What the driver does send: firmware version, PSK hash read, reset, OTP read,
 MCU config upload and sensor-register writes. The register writes set the
 sensor's volatile capture settings at every start, as the Windows driver does.
+
+## License
+
+LGPL-2.1-or-later ([LICENSE](LICENSE)). The driver patch derives from
+libfprint and stays LGPL-2.1-or-later; the original code here (the
+`goodix-engine` PE loader and helper, the tools, and the scripts) is under the
+same license. Goodix's Windows DLL and calibration are **not** part of this
+repository and are never redistributed — each user supplies their own copy
+from their own machine.

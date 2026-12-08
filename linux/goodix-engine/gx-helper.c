@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* goodix-engine-helper: runs Goodix's fingerprint algorithm (from the
  * Windows driver's GoodixEngineAdapter.dll, loaded with our own PE loader)
  * in its own process for libfprint's goodixtls52xd driver.

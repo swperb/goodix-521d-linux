@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* The Windows functions GoodixEngineAdapter.dll imports, implemented on
  * Linux with the Windows x64 calling convention. Everything the engine does
  * with files is confined to a data directory (GOODIX_ENGINE_ROOT, default

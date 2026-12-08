@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Minimal PE32+ loader. See peloader.h. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

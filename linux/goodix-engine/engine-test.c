@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Load GoodixEngineAdapter.dll with our own PE loader and poke it.
  *   engine-test DLL [export...]
  * Calls each named export that takes no arguments and prints the result. */
