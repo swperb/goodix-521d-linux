@@ -24,10 +24,10 @@ index 104ce5e6..c5c266de 100644
  usb:v27C6p532D*
 diff --git c/libfprint/drivers/goodixtls/engine/goodix_alg.h w/libfprint/drivers/goodixtls/engine/goodix_alg.h
 new file mode 100644
-index 00000000..d0d3468b
+index 00000000..9c2ab65d
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/goodix_alg.h
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,316 @@
 +/*
 + * goodix_alg.h - calling convention for the Goodix "Milan_v_3.01.09.11"
 + * fingerprint algorithm exported by GoodixEngineAdapter.dll (x64, MS ABI).
@@ -59,6 +59,12 @@ index 00000000..d0d3468b
 +/* ------------------------------------------------------------------ */
 +/* Sensor constants for 27c6:521d (chip GF5298, id 0x220fa6)           */
 +/* ------------------------------------------------------------------ */
++/* The exact algorithm version this code was reverse-engineered against. All
++ * the struct offsets, the sensor-type table and the call signatures here come
++ * from this build; a different version may lay them out differently, so the
++ * helper refuses to run on anything else. getAlgorithmVersion() returns it. */
++#define GX_ALG_VERSION      "Milan_v_3.01.09.11"
++
 +#define GX_SENSOR_TYPE      12      /* [V] Windows passes 12 (logs + table) */
 +#define GX_WIDTH            80      /* [V] cols */
 +#define GX_HEIGHT           64      /* [V] rows */
@@ -368,10 +374,10 @@ index 00000000..2081226c
 +#define GX_FRAME_PIXELS (64 * 80)
 diff --git c/libfprint/drivers/goodixtls/engine/gx-helper.c w/libfprint/drivers/goodixtls/engine/gx-helper.c
 new file mode 100644
-index 00000000..0c8f00eb
+index 00000000..722bc503
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/gx-helper.c
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,397 @@
 +/* goodix-engine-helper: runs Goodix's fingerprint algorithm (from the
 + * Windows driver's GoodixEngineAdapter.dll, loaded with our own PE loader)
 + * in its own process for libfprint's goodixtls52xd driver.
@@ -411,6 +417,7 @@ index 00000000..0c8f00eb
 +F(ppp_param_init); F(preprocess_load_calidata); F(preprocess_set_mode); F(preprocessor);
 +F(enrolStartEx); F(enrolAddImage); F(enrolDeleteImage); F(enrolGetTemplate); F(enrolFinish);
 +F(templateGetPackedSize); F(templatePack); F(templateUnPack); F(templateDelete); F(identifyImage);
++F(getAlgorithmVersion);
 +#undef F
 +
 +static int in_fd = 0, out_fd = 1;
@@ -492,7 +499,29 @@ index 00000000..0c8f00eb
 +    L(ppp_param_init); L(preprocess_load_calidata); L(preprocess_set_mode); L(preprocessor);
 +    L(enrolStartEx); L(enrolAddImage); L(enrolDeleteImage); L(enrolGetTemplate); L(enrolFinish);
 +    L(templateGetPackedSize); L(templatePack); L(templateUnPack); L(templateDelete); L(identifyImage);
++    L(getAlgorithmVersion);
 +#undef L
++
++    /* Refuse an engine version we were not reverse-engineered against: the
++     * struct offsets and sensor-type table would likely be wrong, and a
++     * silently-misbehaving matcher is worse than a clear failure. A developer
++     * can opt in to test a new version with GOODIX_ENGINE_ALLOW_ANY_VERSION=1. */
++    char ver[128] = {0};
++    getAlgorithmVersion(ver);
++    if (strcmp(ver, GX_ALG_VERSION) != 0) {
++        if (getenv("GOODIX_ENGINE_ALLOW_ANY_VERSION")) {
++            fprintf(stderr, "goodix-engine-helper: WARNING: engine version \"%s\" != "
++                    "validated \"%s\"; continuing because GOODIX_ENGINE_ALLOW_ANY_VERSION is set\n",
++                    ver, GX_ALG_VERSION);
++        } else {
++            fprintf(stderr, "goodix-engine-helper: GoodixEngineAdapter.dll reports algorithm "
++                    "version \"%s\", but this build was reverse-engineered against \"%s\". "
++                    "Refusing to use it (the data layouts may differ). If you want to try it "
++                    "anyway, set GOODIX_ENGINE_ALLOW_ANY_VERSION=1.\n", ver, GX_ALG_VERSION);
++            return -7;
++        }
++    }
++
 +    snprintf(path, sizeof path, "%s/goodix.dat", root());
 +    FILE* f = fopen(path, "rb");
 +    if (!f) return -3;

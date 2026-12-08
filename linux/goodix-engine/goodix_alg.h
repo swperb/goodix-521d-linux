@@ -29,6 +29,12 @@
 /* ------------------------------------------------------------------ */
 /* Sensor constants for 27c6:521d (chip GF5298, id 0x220fa6)           */
 /* ------------------------------------------------------------------ */
+/* The exact algorithm version this code was reverse-engineered against. All
+ * the struct offsets, the sensor-type table and the call signatures here come
+ * from this build; a different version may lay them out differently, so the
+ * helper refuses to run on anything else. getAlgorithmVersion() returns it. */
+#define GX_ALG_VERSION      "Milan_v_3.01.09.11"
+
 #define GX_SENSOR_TYPE      12      /* [V] Windows passes 12 (logs + table) */
 #define GX_WIDTH            80      /* [V] cols */
 #define GX_HEIGHT           64      /* [V] rows */

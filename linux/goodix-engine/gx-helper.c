@@ -37,6 +37,7 @@
 F(ppp_param_init); F(preprocess_load_calidata); F(preprocess_set_mode); F(preprocessor);
 F(enrolStartEx); F(enrolAddImage); F(enrolDeleteImage); F(enrolGetTemplate); F(enrolFinish);
 F(templateGetPackedSize); F(templatePack); F(templateUnPack); F(templateDelete); F(identifyImage);
+F(getAlgorithmVersion);
 #undef F
 
 static int in_fd = 0, out_fd = 1;
@@ -118,7 +119,29 @@ static int engine_init(void)
     L(ppp_param_init); L(preprocess_load_calidata); L(preprocess_set_mode); L(preprocessor);
     L(enrolStartEx); L(enrolAddImage); L(enrolDeleteImage); L(enrolGetTemplate); L(enrolFinish);
     L(templateGetPackedSize); L(templatePack); L(templateUnPack); L(templateDelete); L(identifyImage);
+    L(getAlgorithmVersion);
 #undef L
+
+    /* Refuse an engine version we were not reverse-engineered against: the
+     * struct offsets and sensor-type table would likely be wrong, and a
+     * silently-misbehaving matcher is worse than a clear failure. A developer
+     * can opt in to test a new version with GOODIX_ENGINE_ALLOW_ANY_VERSION=1. */
+    char ver[128] = {0};
+    getAlgorithmVersion(ver);
+    if (strcmp(ver, GX_ALG_VERSION) != 0) {
+        if (getenv("GOODIX_ENGINE_ALLOW_ANY_VERSION")) {
+            fprintf(stderr, "goodix-engine-helper: WARNING: engine version \"%s\" != "
+                    "validated \"%s\"; continuing because GOODIX_ENGINE_ALLOW_ANY_VERSION is set\n",
+                    ver, GX_ALG_VERSION);
+        } else {
+            fprintf(stderr, "goodix-engine-helper: GoodixEngineAdapter.dll reports algorithm "
+                    "version \"%s\", but this build was reverse-engineered against \"%s\". "
+                    "Refusing to use it (the data layouts may differ). If you want to try it "
+                    "anyway, set GOODIX_ENGINE_ALLOW_ANY_VERSION=1.\n", ver, GX_ALG_VERSION);
+            return -7;
+        }
+    }
+
     snprintf(path, sizeof path, "%s/goodix.dat", root());
     FILE* f = fopen(path, "rb");
     if (!f) return -3;
