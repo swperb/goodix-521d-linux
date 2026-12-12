@@ -1213,10 +1213,10 @@ index 00000000..55baab92
 \ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/engine/winapi.c w/libfprint/drivers/goodixtls/engine/winapi.c
 new file mode 100644
-index 00000000..80aabcd3
+index 00000000..1879f2dc
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/engine/winapi.c
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1024 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/* The Windows functions GoodixEngineAdapter.dll imports, implemented on
 + * Linux with the Windows x64 calling convention. Everything the engine does
@@ -1890,6 +1890,16 @@ index 00000000..80aabcd3
 +    return !pthread_cond_timedwait(cv_get(cv), cs_get(cs), &ts);
 +}
 +
++/* Slim reader/writer locks, exclusive mode only: the 8-byte SRWLOCK holds a
++ * pointer, like a critical section's first field (SRWLOCK_INIT is zero). */
++static WINAPI void w_AcquireSRWLockExclusive(void* l) { pthread_mutex_lock(cs_get(l)); }
++static WINAPI void w_ReleaseSRWLockExclusive(void* l) { pthread_mutex_unlock(cs_get(l)); }
++static WINAPI BOOL w_SleepConditionVariableSRW(void* cv, void* l, DWORD ms, DWORD flags)
++{
++    (void) flags;
++    return w_SleepConditionVariableCS(cv, l, ms);
++}
++
 +/* Interlocked singly-linked lists (used by the CRT). */
 +static pthread_mutex_t slist_lock = PTHREAD_MUTEX_INITIALIZER;
 +static WINAPI void w_InitializeSListHead(void* h) { memset(h, 0, 16); }
@@ -2129,6 +2139,7 @@ index 00000000..80aabcd3
 +    abort();
 +}
 +static WINAPI void w_RtlUnwindEx(void) { fprintf(stderr, "goodix-engine: RtlUnwindEx\n"); abort(); }
++static WINAPI void w_RtlUnwind(void) { fprintf(stderr, "goodix-engine: RtlUnwind\n"); abort(); }
 +static WINAPI void w_RtlCaptureContext(void* ctx) { memset(ctx, 0, 1232); }
 +static WINAPI void* w_RtlLookupFunctionEntry(uint64_t pc, uint64_t* base, void* h) { (void) pc; (void) h; if (base) *base = 0; return NULL; }
 +static WINAPI void* w_RtlVirtualUnwind(void) { return NULL; }
@@ -2203,6 +2214,7 @@ index 00000000..80aabcd3
 +    E(RtlLookupFunctionEntry), E(RtlVirtualUnwind), E(UnhandledExceptionFilter),
 +    E(TerminateProcess), E(IsProcessorFeaturePresent), E(InitializeConditionVariable),
 +    E(WakeAllConditionVariable), E(SleepConditionVariableCS),
++    E(AcquireSRWLockExclusive), E(ReleaseSRWLockExclusive), E(SleepConditionVariableSRW), E(RtlUnwind),
 +    /* ADVAPI32 */
 +    E(RegOpenCurrentUser), E(EventUnregister), E(EventRegister), E(RegSetValueExW),
 +    E(RegQueryValueExW), E(RegOpenKeyExW), E(RegCreateKeyExW), E(LookupAccountNameW),
@@ -2232,10 +2244,10 @@ index 00000000..80aabcd3
 \ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
-index 00000000..c190dbee
+index 00000000..08348435
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix.c
-@@ -0,0 +1,1446 @@
+@@ -0,0 +1,1457 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -2558,6 +2570,12 @@ index 00000000..c190dbee
 +      return;
 +  }
 +
++  /* The packet is complete: drop the buffer before handling it. A handler
++   * can run the main loop (libgusb's synchronous transfers do), and the
++   * device can be closed, or the next packet start, before it returns. */
++  g_clear_pointer(&priv->data, g_free);
++  priv->length = 0;
++
 +  switch (flags) {
 +    case GOODIX_FLAGS_MSG_PROTOCOL:
 +        fp_dbg("Got protocol msg");
@@ -2582,9 +2600,6 @@ index 00000000..c190dbee
 +      fp_warn("Unknown flags: 0x%02x", flags);
 +      break;
 +  }
-+
-+  g_clear_pointer(&priv->data, g_free);
-+  priv->length = 0;
 +}
 +
 +void goodix_receive_data_cb(FpiUsbTransfer *transfer, FpDevice *dev,
@@ -2613,9 +2628,13 @@ index 00000000..c190dbee
 +    return;
 +  }
 +
-+  goodix_receive_pack(dev, transfer->buffer, transfer->actual_length);
-+
++  /* Keep a read pending while this packet is handled: a handler can run
++   * the main loop (libgusb's synchronous transfers do, and fprintd does
++   * when a client goes away), and a reply that arrives meanwhile must not
++   * wait for this callback to return. */
 +  goodix_receive_data(dev);
++
++  goodix_receive_pack(dev, transfer->buffer, transfer->actual_length);
 +}
 +
 +void goodix_receive_timeout_cb(FpDevice *dev, gpointer user_data) {
@@ -3251,7 +3270,11 @@ index 00000000..c190dbee
 +      fpi_device_goodixtls_get_instance_private(self);
 +
 +  if (priv->timeout) g_source_destroy(priv->timeout);
-+  g_free(priv->data);
++  /* A read still in flight must neither free priv->data again nor feed this
++   * session's leftovers into the next one. */
++  priv->read_gen++;
++  g_clear_pointer(&priv->data, g_free);
++  priv->length = 0;
 +  g_cancellable_cancel(priv->transfer_cancel_tkn);
 +  goodix_shutdown_tls(dev, error);
 +
@@ -4217,10 +4240,10 @@ index 00000000..c0ce0703
 +                            GPtrArray* templates, gint* match, GError** error);
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
 new file mode 100644
-index 00000000..ddb7a52c
+index 00000000..c7679ada
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.c
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1324 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -4349,7 +4372,7 @@ index 00000000..ddb7a52c
 +
 +  fp_dbg("Device firmware: \"%s\"", firmware);
 +
-+  if (strcmp(firmware, GOODIX_52XD_FIRMWARE_VERSION)) {
++  if (strcmp(firmware, GOODIX_52XD_FIRMWARE_VERSION) && strcmp(firmware, "GFUSB_GM168SEC_APP_10034")) {
 +    g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
 +                "Invalid device firmware: \"%s\"", firmware);
 +    fpi_ssm_mark_failed(user_data, error);
@@ -5252,7 +5275,8 @@ index 00000000..ddb7a52c
 +static void write_sensor_complete(FpDevice *dev, gpointer user_data, GError *error) 
 +{
 +    if (error) {
-+        fp_err("failed to scan: %s (code: %d)", error->message, error->code);
++        /* End the scan, so a pending deactivation can finish. */
++        fpi_ssm_mark_failed(user_data, error);
 +        return;
 +    }
 +    scan_get_img(dev, user_data);
