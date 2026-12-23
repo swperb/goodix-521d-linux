@@ -93,6 +93,9 @@ Based on `goodixtls` from [infinytum/libfprint](https://github.com/infinytum/lib
   key instead of a hard-coded one.
 - **No way to write a key.** `goodix_send_preset_psk_write` and its reply handler
   are deleted, so no code path can change the sensor's key.
+- **Per-sensor settings.** Exposure, timing and finger detection come from the
+  sensor's factory calibration (OTP), as in the Windows driver, instead of one
+  sample sensor's values.
 - Builds against libfprint 1.94.100+ and GCC 15, with `27c6:521d` moved from the
   unsupported list into the autosuspend hwdb.
 
