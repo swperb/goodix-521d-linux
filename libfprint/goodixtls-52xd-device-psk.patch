@@ -2232,7 +2232,7 @@ index 00000000..80aabcd3
 \ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
-index 00000000..c190dbee
+index 00000000..eb4281e7
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix.c
 @@ -0,0 +1,1446 @@
@@ -2862,13 +2862,13 @@ index 00000000..c190dbee
 +    cb_info->user_data = user_data;
 +
 +    goodix_send_protocol(dev, GOODIX_CMD_MCU_SWITCH_TO_FDT_MODE, mode, length,
-+                         free_func, TRUE, 0, reply, goodix_receive_default,
++                         free_func, TRUE, GOODIX_TIMEOUT, reply, goodix_receive_default,
 +                         cb_info);
 +    return;
 +  }
 +
 +  goodix_send_protocol(dev, GOODIX_CMD_MCU_SWITCH_TO_FDT_MODE, mode, length,
-+                       free_func, TRUE, 0, reply, NULL, NULL);
++                       free_func, TRUE, GOODIX_TIMEOUT, reply, NULL, NULL);
 +}
 +
 +void goodix_send_nav_0(FpDevice *dev, GoodixDefaultCallback callback,
@@ -4217,10 +4217,10 @@ index 00000000..c0ce0703
 +                            GPtrArray* templates, gint* match, GError** error);
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
 new file mode 100644
-index 00000000..ddb7a52c
+index 00000000..3610d5de
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.c
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1381 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -4245,6 +4245,7 @@ index 00000000..ddb7a52c
 +#include "fp-image-device.h"
 +#include "fp-image.h"
 +#include "fpi-assembling.h"
++#include "fpi-byte-utils.h"
 +#include "fpi-context.h"
 +#include "fpi-image-device.h"
 +#include "fpi-image.h"
@@ -4275,17 +4276,31 @@ index 00000000..ddb7a52c
 +#define GOODIX52XD_RAW_FRAME_SIZE                                               \
 +    (GOODIX52XD_HEIGHT * GOODIX52XD_SCAN_WIDTH) / 4 * 6
 +#define GOODIX52XD_CAP_FRAMES 10 // Number of frames we capture per swipe
++#define GOODIX52XD_DETECT_ZONES 8
++/* Set in a detector event when readings rose above their base. */
++#define GOODIX52XD_DETECT_ROSE 0x80
++/* Reading a frame is bracketed by writes of this register, as the Windows
++ * driver does (MilanHvSerMcuGetImage). Left started, the finger detector
++ * reads zeros. */
++#define GOODIX52XD_REG_IMAGE 0x022c
++#define GOODIX52XD_IMAGE_STOP 0x020a
 +
 +typedef unsigned short Goodix52xdPix;
 +
 +struct _FpiDeviceGoodixTls52XD {
 +  FpiDeviceGoodixTls parent;
 +
-+  guint8* otp;
++  /* From the sensor's factory calibration, see tune_sensor(). */
++  guint8 config[sizeof(goodix_52xd_config)];
++  guint16 detect_levels[4];
++  guint16 image_levels[4];
++  guint8 image_gain;
++  /* What the detector reads without a finger, see set_detect_base(). */
++  guint8 detect_base[GOODIX52XD_DETECT_ZONES * 2];
 +
 +  GSList* frames;
 +
-+  Goodix52xdPix empty_img[GOODIX52XD_FRAME_SIZE];
++  Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE]; /* the last one read */
 +
 +  /* Matching with Goodix's own algorithm (goodix52xd-engine.c). */
 +  GoodixEngine* engine;
@@ -4463,31 +4478,81 @@ index 00000000..ddb7a52c
 +    fpi_ssm_next_state(user_data);
 +}
 +
-+enum otp_write_states {
-+    OTP_WRITE_1,
-+    OTP_WRITE_2,
-+
-+    OTP_WRITE_NUM,
-+};
-+
-+static void otp_write_run(FpiSsm* ssm, FpDevice* dev)
++/* The configuration starts with each section's offset and length; registers
++ * follow as address/value pairs. */
++static void set_config_register(guint8* config, guint section, guint16 reg,
++                                guint16 value)
 +{
-+    /*FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
-+    switch (fpi_ssm_get_cur_state(ssm)) {
-+    case OTP_WRITE_1:
-+        guint8 sensor1[] = {0x0a, 0x02};
-+        goodix_send_write_sensor_register(
-+        dev, 0x022c, sensor1, check_none,
-+        ssm);
-+        break;
-+    case OTP_WRITE_2:
-+        guint8 sensor2[] = {0x0a, 0x03};
-+        goodix_send_write_sensor_register(
-+            dev, 0x022c, sensor2, check_none,
-+            ssm);
-+        fpi_ssm_next_state(ssm);
-+        break;
-+    }*/
++    guint start = config[1 + 2 * section];
++    guint end = start + config[2 + 2 * section];
++
++    for (guint i = start; i + 4 <= end; i += 4) {
++        if (FP_READ_UINT16_LE(config + i) == reg) {
++            FP_WRITE_UINT16_LE(config + i + 2, value);
++            return;
++        }
++    }
++    g_assert_not_reached();
++}
++
++/* The four image-calibration (DAC) levels of mcu_get_image and
++ * mcu_switch_to_fdt_down, nine bits each. The 2021 port used otp[26] + 6,
++ * otp[26], otp[45] + 6, otp[45]; GOODIX_CALI=legacy selects that, for
++ * comparison. */
++static void image_cali(const guint8* otp, guint16 out[4])
++{
++    const char* mode = g_getenv("GOODIX_CALI");
++    if (mode && g_str_equal(mode, "legacy")) {
++        out[0] = otp[26] + 6; out[1] = otp[26];
++        out[2] = otp[45] + 6; out[3] = otp[45];
++        return;
++    }
++    out[0] = (otp[0x17] & 0x01) << 8 | otp[0x1a];
++    out[1] = (otp[0x28] & 0x08) << 5 | otp[0x2c];
++    out[2] = (otp[0x28] & 0x10) << 4 | otp[0x2d];
++    out[3] = (otp[0x28] & 0x20) << 3 | otp[0x2e];
++
++    /* Experiment: GOODIX_DAC_OFFSET shifts all four. */
++    const char* off = g_getenv("GOODIX_DAC_OFFSET");
++    if (off) {
++        int d = atoi(off);
++        for (int i = 0; i < 4; i++)
++            out[i] = CLAMP(out[i] + d, 0, 0x1ff);
++    }
++}
++
++/* Exposure, timing and detection threshold differ from sensor to sensor. The
++ * factory left them in the OTP; this is how the Windows driver reads it
++ * (_MilanHvSerHuGetTcodeAndDiffFromOtp and GetChipConfig in Wbdi.dll). */
++static gboolean tune_sensor(FpiDeviceGoodixTls52XD* self, const guint8* otp)
++{
++    guint8 low = otp[0x17], high = otp[0x28];
++    guint steps = (low & 0x3e) >> 1;
++    guint delta = steps ? (steps + 1) / 3 : 13;
++    guint16 sum = 0xa5a5;
++
++    if (!low || !high)
++        return FALSE;
++
++    self->detect_levels[0] = (low & 0x40) << 2 | otp[0x21];
++    self->detect_levels[1] = (high & 0x01) << 8 | otp[0x29];
++    self->detect_levels[2] = (high & 0x02) << 7 | otp[0x2a];
++    self->detect_levels[3] = (high & 0x04) << 6 | otp[0x2b];
++    image_cali(otp, self->image_levels);
++    self->image_gain = low & 0x80 ? 0x05 : 0x0a;
++
++    memcpy(self->config, goodix_52xd_config, sizeof(self->config));
++    if (otp[0x1b])
++        set_config_register(self->config, 4, 0x5c, otp[0x1b] * 2);
++    if (otp[0x20])
++        set_config_register(self->config, 2, 0x5c, otp[0x20]);
++    set_config_register(self->config, 2, 0x82, delta << 8 | 0x80);
++    if (high >> 6)
++        set_config_register(self->config, 2, 0x56, 0x1406 + (high >> 6));
++    for (guint i = 0; i < sizeof(self->config) - 2; i += 2)
++        sum += FP_READ_UINT16_LE(self->config + i);
++    FP_WRITE_UINT16_LE(self->config + sizeof(self->config) - 2, -sum);
++    return TRUE;
 +}
 +
 +static void read_otp_callback(FpDevice* dev, guint8* data, guint16 len,
@@ -4503,13 +4568,11 @@ index 00000000..ddb7a52c
 +                                             "OTP is invalid (len: %d)", 64));
 +        return;
 +    }
-+    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
-+    free(self->otp);
-+    self->otp = malloc(64);
-+    memcpy(self->otp, data, 64);
-+    {
-+        g_autofree gchar* hex = data_to_str(self->otp, 64);
-+        fp_info("OTP: %s", hex);
++    if (!tune_sensor(FPI_DEVICE_GOODIXTLS52XD(dev), data)) {
++        fpi_ssm_mark_failed(ssm, g_error_new(FP_DEVICE_ERROR,
++                                             FP_DEVICE_ERROR_DATA_INVALID,
++                                             "Sensor has no factory calibration"));
++        return;
 +    }
 +    fpi_ssm_next_state(ssm);
 +}
@@ -4555,7 +4618,7 @@ index 00000000..ddb7a52c
 +        break;
 +
 +    case ACTIVATE_SET_MCU_CONFIG:
-+        goodix_send_upload_config_mcu(dev, goodix_52xd_config,
++        goodix_send_upload_config_mcu(dev, FPI_DEVICE_GOODIXTLS52XD(dev)->config,
 +                                      sizeof(goodix_52xd_config), NULL,
 +                                      check_config_upload, ssm);
 +        break;
@@ -4631,22 +4694,13 @@ index 00000000..ddb7a52c
 +// ---- SCAN SECTION START ----
 +
 +enum SCAN_STAGES {
-+    SCAN_STAGE_SWITCH_TO_FDT_DOWN,
-+    SCAN_STAGE_SWITCH_TO_FDT_MODE,
++    SCAN_STAGE_CHECK_FINGER,   /* one frame: is a finger resting already? */
++    SCAN_STAGE_MEASURE_DETECT, /* read the detector without a finger */
++    SCAN_STAGE_WAIT_FINGER,    /* sleep until its readings drop */
 +    SCAN_STAGE_GET_IMG,
 +
 +    SCAN_STAGE_NUM,
 +};
-+
-+static void check_none_cmd(FpDevice* dev, guint8* data, guint16 len,
-+                           gpointer ssm, GError* err)
-+{
-+    if (err) {
-+        fpi_ssm_mark_failed(ssm, err);
-+        return;
-+    }
-+    fpi_ssm_next_state(ssm);
-+}
 +
 +static unsigned char get_pix(struct fpi_frame_asmbl_ctx* ctx,
 +                             struct fpi_frame* frame, unsigned int x,
@@ -4803,12 +4857,11 @@ index 00000000..ddb7a52c
 +    *(info->frames) = g_slist_append(*(info->frames), frame);
 +}
 +
-+static void save_frame(FpiDeviceGoodixTls52XD* self, guint8* raw)
++static void save_frame(FpiDeviceGoodixTls52XD* self)
 +{
-+    Goodix52xdPix* frame = malloc(GOODIX52XD_FRAME_SIZE * sizeof(Goodix52xdPix));
-+    decode_frame(frame, raw);
-+    dump_frame(frame);
-+    self->frames = g_slist_append(self->frames, frame);
++    dump_frame(self->frame);
++    self->frames = g_slist_append(self->frames,
++                                  g_memdup2(self->frame, sizeof(self->frame)));
 +}
 +
 +
@@ -4981,14 +5034,12 @@ index 00000000..ddb7a52c
 +    return env ? g_ascii_strtod(env, NULL) : GOODIX52XD_NO_FINGER_MEAN;
 +}
 +
-+static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
-+                             gpointer ssm, GError* err)
++static void scan_on_image_stopped(FpDevice* dev, gpointer ssm, GError* err)
 +{
 +    if (err) {
 +        fpi_ssm_mark_failed(ssm, err);
 +        return;
 +    }
-+
 +
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
 +
@@ -4997,12 +5048,18 @@ index 00000000..ddb7a52c
 +        return;
 +    }
 +
++    if (fpi_ssm_get_cur_state(ssm) == SCAN_STAGE_CHECK_FINGER) {
++        if (frame_mean(self->frame) > no_finger_mean())
++            fpi_ssm_next_state(ssm);
++        else
++            fpi_ssm_jump_to_state(ssm, SCAN_STAGE_GET_IMG);
++        return;
++    }
++
 +    /* After a capture: the sensor has no reliable finger-up event here, so
 +     * look at single frames until the finger has gone. */
 +    if (self->waiting_lift) {
-+        Goodix52xdPix frame[GOODIX52XD_FRAME_SIZE];
-+        decode_frame(frame, data);
-+        double mean = frame_mean(frame);
++        double mean = frame_mean(self->frame);
 +        if (mean > no_finger_mean()) {
 +            fp_dbg("finger lifted (frame mean %.0f)", mean);
 +            self->waiting_lift = FALSE;
@@ -5010,15 +5067,15 @@ index 00000000..ddb7a52c
 +            fpi_ssm_next_state(ssm);
 +        } else {
 +            self->scan_delayed = TRUE;
-+            fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE,
++            fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_GET_IMG,
 +                                          GOODIX52XD_LIFT_POLL_MS);
 +        }
 +        return;
 +    }
 +
-+    save_frame(self, data);
++    save_frame(self);
 +    if (g_slist_length(self->frames) <= GOODIX52XD_CAP_FRAMES) {
-+        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
++        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_GET_IMG);
 +    }
 +    else if (frame_mean(g_slist_last(self->frames)->data) > no_finger_mean()) {
 +        /* The finger detector fired without a finger: re-arm quietly. */
@@ -5027,7 +5084,7 @@ index 00000000..ddb7a52c
 +        g_slist_free_full(self->frames, g_free);
 +        self->frames = g_slist_alloc();
 +        self->scan_delayed = TRUE;
-+        fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_SWITCH_TO_FDT_DOWN, 50);
++        fpi_ssm_jump_to_state_delayed(ssm, SCAN_STAGE_CHECK_FINGER, 50);
 +    }
 +    else {
 +        GSList* raw_frames = g_slist_nth(self->frames, 1);
@@ -5067,111 +5124,150 @@ index 00000000..ddb7a52c
 +        fpi_image_device_image_captured(img_dev, img);
 +
 +        self->waiting_lift = TRUE;
-+        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
++        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_GET_IMG);
 +    }
 +}
 +
-+enum scan_empty_img_state {
-+    SCAN_EMPTY_NAV0,
-+    SCAN_EMPTY_GET_IMG,
-+
-+    SCAN_EMPTY_NUM,
-+};
-+
-+static void on_scan_empty_img(FpDevice* dev, guint8* data, guint16 length,
-+                              gpointer ssm, GError* error)
++static void scan_on_read_img(FpDevice* dev, guint8* data, guint16 len,
++                             gpointer ssm, GError* err)
 +{
-+    if (error) {
-+        fpi_ssm_mark_failed(ssm, error);
++    if (!err && len < GOODIX52XD_RAW_FRAME_SIZE)
++        err = g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                          "Frame too short (%d)", len);
++    if (err) {
++        fpi_ssm_mark_failed(ssm, err);
 +        return;
 +    }
-+    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
-+    decode_frame(self->empty_img, data);
-+    dump_frame(self->empty_img);
-+    fpi_ssm_next_state(ssm);
-+}
-+static void scan_empty_run(FpiSsm* ssm, FpDevice* dev)
-+{
-+
-+    switch (fpi_ssm_get_cur_state(ssm)) {
-+    case SCAN_EMPTY_NAV0:
-+        goodix_send_nav_0(dev, check_none_cmd, ssm);
-+        break;
-+
-+    case SCAN_EMPTY_GET_IMG: {
-+        FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
-+        FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
-+        guint8 payload[] = {0x43, 0x03, self->otp[26] + 6, 0x00, self->otp[26], 0x00, self->otp[45] + 6, 0x00, self->otp[45], 0x00};
-+        goodix_tls_read_image(dev, payload, sizeof(payload), on_scan_empty_img, ssm);
-+        break;
-+    }
-+    }
-+}
-+
-+static void scan_empty_img(FpDevice* dev, FpiSsm* ssm)
-+{
-+    fpi_ssm_start_subsm(ssm, fpi_ssm_new(dev, scan_empty_run, SCAN_EMPTY_NUM));
-+}
-+
-+
-+/* The four image-calibration (DAC) bytes the sensor expects in
-+ * mcu_get_image and mcu_switch_to_fdt_down. goodix-fp-dump's driver_52xd.py
-+ * sends a7 a1 a7 a3 for its sample sensor, whose OTP holds a1 a7 a3 at bytes
-+ * 44-46, so they are otp[45], otp[44], otp[45], otp[46]. The 2021 port used
-+ * otp[26] + 6, otp[26], otp[45] + 6, otp[45]; GOODIX_CALI=legacy selects that,
-+ * for comparison. */
-+static void image_cali(const guint8* otp, guint8 out[4])
-+{
-+    const char* mode = g_getenv("GOODIX_CALI");
-+    if (mode && g_str_equal(mode, "legacy")) {
-+        out[0] = otp[26] + 6; out[1] = otp[26];
-+        out[2] = otp[45] + 6; out[3] = otp[45];
-+        return;
-+    }
-+    /* As the Windows driver logs it ("image set dac[0..3]"): b2 ac b4 ae
-+     * for an OTP with ac b4 ae at bytes 44-46. The 2021 reference capture
-+     * (a7 a1 a7 a3 for a1 a7 a3) can't tell otp[44]+6 from otp[45]. */
-+    out[0] = otp[44] + 6; out[1] = otp[44];
-+    out[2] = otp[45]; out[3] = otp[46];
-+
-+    /* Experiment: GOODIX_DAC_OFFSET shifts all four. */
-+    const char* off = g_getenv("GOODIX_DAC_OFFSET");
-+    if (off) {
-+        int d = atoi(off);
-+        for (int i = 0; i < 4; i++)
-+            out[i] = (guint8) CLAMP(out[i] + d, 0, 255);
-+    }
++    decode_frame(FPI_DEVICE_GOODIXTLS52XD(dev)->frame, data);
++    goodix_send_write_sensor_register(dev, GOODIX52XD_REG_IMAGE, GOODIX52XD_IMAGE_STOP,
++                                      scan_on_image_stopped, ssm);
 +}
 +
 +static void scan_get_img(FpDevice* dev, FpiSsm* ssm)
 +{
 +    FpImageDevice* img_dev = FP_IMAGE_DEVICE(dev);
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(img_dev);
-+    guint8 cali[4];
-+    image_cali(self->otp, cali);
-+    guint8 payload[] = {0x43, 0x03, cali[0], 0x00, cali[1], 0x00, cali[2], 0x00, cali[3], 0x00};
++    guint8 payload[10] = {0x43, 0x03};
++    for (int i = 0; i < 4; i++)
++        FP_WRITE_UINT16_LE(payload + 2 + 2 * i, self->image_levels[i]);
 +    const char* env = g_getenv("GOODIX_IMG_B0");
 +    if (env)
 +        payload[0] = (guint8) g_ascii_strtoull(env, NULL, 0);
-+    fp_dbg("get_image payload %02x %02x %02x %02x %02x %02x", payload[0], payload[1], payload[2], payload[4], payload[6], payload[8]);
 +    goodix_tls_read_image(dev, payload, sizeof(payload), scan_on_read_img, ssm);
 +}
 +
-+const guint8 fdt_switch_state_mode_52xd[] = {
-+    0x0d, 0x01, 0x27, 0x01, 0x21, 0x01, 0x27,
-+    0x01, 0x23, 0x01, 0x8d, 0x8d, 0x86, 0x86,
-+    0x97, 0x97, 0x8f, 0x8f, 0x9b, 0x9b, 0x92,
-+    0x92, 0x96, 0x96, 0x8c, 0x8c, 0x01
-+};
++/* ---- Finger detection ----------------------------------------------------
++ *
++ * The sensor watches eight zones by itself and reports when their readings
++ * leave a base we give it by more than the configured delta. They drop when
++ * a finger lands. They rise when the base was too low, for instance because
++ * a finger was just leaving while it was measured; the event then carries
++ * readings for a better one. What they are without a finger differs from
++ * sensor to sensor and drifts, so the base is measured before each wait. */
 +
-+guint8 fdt_switch_state_down_52xd[] = {
-+    0x9c, 0x01, 0x27, 0x01, 0x21, 0x01, 0x21,
-+    0x01, 0x23, 0x01, 0x8d, 0x8d, 0x86, 0x86,
-+    0x97, 0x97, 0x8f, 0x8f, 0x9b, 0x9b, 0x92,
-+    0x92, 0x96, 0x96, 0x8c, 0x8c, 0x00, 0x00,
-+    0x05, 0x03, 0xa7, 0x00, 0xa1, 0x00, 0xa7,
-+    0x00, 0xa3, 0x00, 0x00
-+};
++/* Commands take each reading halved, twice. */
++static void set_detect_base(FpiDeviceGoodixTls52XD* self, const guint8* readings)
++{
++    for (int i = 0; i < GOODIX52XD_DETECT_ZONES; i++)
++        self->detect_base[2 * i] = self->detect_base[2 * i + 1] =
++            FP_READ_UINT16_LE(readings + 2 * i) >> 1;
++}
++
++/* The common start of both detector commands; returns its length. */
++static gsize fill_detect_request(FpiDeviceGoodixTls52XD* self, guint8* request,
++                                 guint8 mode, gboolean start)
++{
++    request[0] = mode;
++    request[1] = 0x01;
++    for (int i = 0; i < 4; i++)
++        FP_WRITE_UINT16_LE(request + 2 + 2 * i, self->detect_levels[i]);
++    memcpy(request + 10, self->detect_base, sizeof(self->detect_base));
++    request[26] = start;
++    return 27;
++}
++
++static void send_measure(FpDevice* dev, gboolean start, GoodixDefaultCallback callback,
++                         FpiSsm* ssm)
++{
++    guint8 request[27];
++    gsize length = fill_detect_request(FPI_DEVICE_GOODIXTLS52XD(dev), request, 0x0d, start);
++
++    goodix_send_mcu_switch_to_fdt_mode(dev, request, length, start, NULL, callback, ssm);
++}
++
++static void send_wait_finger(FpDevice* dev, gboolean start, GoodixDefaultCallback callback,
++                             FpiSsm* ssm)
++{
++    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(dev);
++    guint8 request[40] = {0};
++    gsize length = fill_detect_request(self, request, 0x9c, start) + 1;
++
++    request[length++] = self->image_gain;
++    request[length++] = 0x03;
++    for (int i = 0; i < 4; i++, length += 2)
++        FP_WRITE_UINT16_LE(request + length, self->image_levels[i]);
++    request[length] = 0x03;
++    goodix_send_mcu_switch_to_fdt_down(dev, request, sizeof(request), start, NULL,
++                                       callback, ssm);
++}
++
++static gboolean check_detect_reply(guint16 len, gpointer ssm, GError* err)
++{
++    if (!err && len < 4 + 2 * GOODIX52XD_DETECT_ZONES)
++        err = g_error_new(FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                          "Finger detection reply too short (%d)", len);
++    if (err)
++        fpi_ssm_mark_failed(ssm, err);
++    return !err;
++}
++
++static void on_measured(FpDevice* dev, guint8* data, guint16 len, gpointer ssm,
++                        GError* err)
++{
++    if (!check_detect_reply(len, ssm, err))
++        return;
++    set_detect_base(FPI_DEVICE_GOODIXTLS52XD(dev), data + 4);
++    fpi_ssm_next_state(ssm);
++}
++
++static void on_measure_ready(FpDevice* dev, guint8* data, guint16 len, gpointer ssm,
++                             GError* err)
++{
++    if (err)
++        fpi_ssm_mark_failed(ssm, err);
++    else
++        send_measure(dev, TRUE, on_measured, ssm);
++}
++
++static void on_finger_event(FpDevice* dev, guint8* data, guint16 len, gpointer ssm,
++                            GError* err)
++{
++    if (!check_detect_reply(len, ssm, err))
++        return;
++    guint16 event = FP_READ_UINT16_LE(data);
++    guint16 first = FP_READ_UINT16_LE(data + 4);
++    fp_dbg("finger event %#x, zones %#x, first reading %d (base %d)", event,
++           FP_READ_UINT16_LE(data + 2), first,
++           FPI_DEVICE_GOODIXTLS52XD(dev)->detect_base[0] * 2);
++    if (!first) {
++        /* Not a reading. */
++        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_CHECK_FINGER);
++    } else if (event & GOODIX52XD_DETECT_ROSE) {
++        set_detect_base(FPI_DEVICE_GOODIXTLS52XD(dev), data + 4);
++        fpi_ssm_jump_to_state(ssm, SCAN_STAGE_WAIT_FINGER);
++    } else {
++        fpi_ssm_next_state(ssm);
++    }
++}
++
++static void on_wait_ready(FpDevice* dev, guint8* data, guint16 len, gpointer ssm,
++                          GError* err)
++{
++    if (err)
++        fpi_ssm_mark_failed(ssm, err);
++    else
++        send_wait_finger(dev, TRUE, on_finger_event, ssm);
++}
 +
 +static void scan_run_state(FpiSsm* ssm, FpDevice* dev)
 +{
@@ -5186,67 +5282,30 @@ index 00000000..ddb7a52c
 +
 +    switch (fpi_ssm_get_cur_state(ssm)) {
 +
-+    case SCAN_STAGE_SWITCH_TO_FDT_MODE:
++    case SCAN_STAGE_MEASURE_DETECT:
 +        self->scan_io = TRUE;
-+        goodix_send_mcu_switch_to_fdt_mode(dev, (guint8*) fdt_switch_state_mode_52xd,
-+                                           sizeof(fdt_switch_state_mode_52xd), FALSE, NULL,
-+                                           check_none_cmd, ssm);
++        memset(self->detect_base, 0, sizeof(self->detect_base));
++        send_measure(dev, FALSE, on_measure_ready, ssm);
 +        break;
 +
-+    case SCAN_STAGE_SWITCH_TO_FDT_DOWN:
++    case SCAN_STAGE_WAIT_FINGER:
 +        /* Waits for a finger, possibly forever: deactivation drops it. */
 +        self->scan_io = FALSE;
-+        // FDT Down Cali
-+        fdt_switch_state_down_52xd[2] = self->otp[33];
-+        fdt_switch_state_down_52xd[4] = self->otp[41];
-+        fdt_switch_state_down_52xd[6] = self->otp[42];
-+        fdt_switch_state_down_52xd[8] = self->otp[43];
-+
-+        // Image Cali
-+        {
-+            guint8 cali[4];
-+            image_cali(self->otp, cali);
-+            fdt_switch_state_down_52xd[30] = cali[0];
-+            fdt_switch_state_down_52xd[32] = cali[1];
-+            fdt_switch_state_down_52xd[34] = cali[2];
-+            fdt_switch_state_down_52xd[36] = cali[3];
-+        }
-+
-+
-+
-+        fdt_switch_state_down_52xd[26] = 0x00;
-+
-+        goodix_send_mcu_switch_to_fdt_down(dev, (guint8*) fdt_switch_state_down_52xd,
-+                                           sizeof(fdt_switch_state_down_52xd), FALSE, NULL,
-+                                           receive_fdt_down_ack, ssm);
++        send_wait_finger(dev, FALSE, on_wait_ready, ssm);
 +        break;
++
++    case SCAN_STAGE_CHECK_FINGER:
 +    case SCAN_STAGE_GET_IMG:
 +        self->scan_io = TRUE;
-+        /* Register 0x022c is written 05 03 (0x0305) before the image, as the
-+         * Windows driver does. The 2021 code had "guint16 payload = {0x05,
-+         * 0x03}", which C reads as 0x0005. GOODIX_REG22C overrides it, for
-+         * experiments. */
-+        guint16 reg22c = 0x0305;
++        /* GOODIX_REG22C overrides the value, for experiments. */
++        guint16 start = 0x0300 | self->image_gain;
 +        const char* env = g_getenv("GOODIX_REG22C");
 +        if (env)
-+            reg22c = (guint16) g_ascii_strtoull(env, NULL, 0);
-+        goodix_send_write_sensor_register(dev, 0x022c, reg22c, write_sensor_complete, ssm);
++            start = (guint16) g_ascii_strtoull(env, NULL, 0);
++        goodix_send_write_sensor_register(dev, GOODIX52XD_REG_IMAGE, start,
++                                          write_sensor_complete, ssm);
 +        break;
 +    }
-+}
-+
-+static void receive_fdt_down_ack(FpDevice* dev, guint8* data, guint16 len,
-+                           gpointer ssm, GError* err)
-+{
-+    if (err) {
-+        fpi_ssm_mark_failed(ssm, err);
-+        return;
-+    }
-+
-+    fdt_switch_state_down_52xd[26] = 0x01;
-+    goodix_send_mcu_switch_to_fdt_down(dev, (guint8*) fdt_switch_state_down_52xd,
-+                                        sizeof(fdt_switch_state_down_52xd), TRUE, NULL,
-+                                        check_none_cmd, ssm);
 +}
 +
 +static void write_sensor_complete(FpDevice *dev, gpointer user_data, GError *error) 
@@ -5505,7 +5564,6 @@ index 00000000..ddb7a52c
 +    FpiDeviceGoodixTls52XD* self = FPI_DEVICE_GOODIXTLS52XD(obj);
 +    g_clear_pointer(&self->engine, goodix_engine_free);
 +    g_clear_pointer(&self->touch_frames, g_free);
-+    g_clear_pointer(&self->otp, free);
 +    G_OBJECT_CLASS(fpi_device_goodixtls52xd_parent_class)->finalize(obj);
 +}
 +
@@ -5546,10 +5604,10 @@ index 00000000..ddb7a52c
 +}
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.h w/libfprint/drivers/goodixtls/goodix52xd.h
 new file mode 100644
-index 00000000..587ad462
+index 00000000..f622a753
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,65 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -5583,31 +5641,31 @@ index 00000000..587ad462
 +#define GOODIX_52XD_RESET_NUMBER (2048)
 +
 +
-+guint8 goodix_52xd_config[] = {
-+    0x70, 0x11, 0x60, 0x71, 0x2c, 0x9d, 0x2c, 0xc9, 0x1c, 0xe5, 0x18, 
-+    0xfd, 0x00, 0xfd, 0x00, 0xfd, 0x03, 0xba, 0x00, 0x01, 0x80, 0xca, 
-+    0x00, 0x08, 0x00, 0x84, 0x00, 0xbe, 0xc3, 0x86, 0x00, 0xb1, 0xb6, 
-+    0x88, 0x00, 0xba, 0xba, 0x8a, 0x00, 0xb3, 0xb3, 0x8c, 0x00, 0xbc, 
-+    0xbc, 0x8e, 0x00, 0xb1, 0xb1, 0x90, 0x00, 0xbb, 0xbb, 0x92, 0x00, 
-+    0xb1, 0xb1, 0x94, 0x00, 0x00, 0x00, 0x96, 0x00, 0x00, 0x00, 0x98, 
-+    0x00, 0x00, 0x00, 0x9a, 0x00, 0x00, 0x00, 0xd2, 0x00, 0x00, 0x00, 
-+    0xd4, 0x00, 0x00, 0x00, 0xd6, 0x00, 0x00, 0x00, 0xd8, 0x00, 0x00, 
-+    0x00, 0x50, 0x00, 0x01, 0x05, 0xd0, 0x00, 0x00, 0x00, 0x70, 0x00, 
-+    0x00, 0x00, 0x72, 0x00, 0x78, 0x56, 0x74, 0x00, 0x34, 0x12, 0x20, 
-+    0x00, 0x10, 0x40, 0x2a, 0x01, 0x02, 0x04, 0x22, 0x00, 0x01, 0x20, 
-+    0x24, 0x00, 0x32, 0x00, 0x80, 0x00, 0x01, 0x00, 0x5c, 0x00, 0x01, 
-+    0x01, 0x56, 0x00, 0x24, 0x20, 0x58, 0x00, 0x01, 0x02, 0x32, 0x00, 
-+    0x04, 0x02, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00, 0x58, 0x82, 
-+    0x00, 0x7f, 0x08, 0x2a, 0x01, 0x82, 0x07, 0x22, 0x00, 0x01, 0x20, 
-+    0x24, 0x00, 0x14, 0x00, 0x80, 0x00, 0x01, 0x40, 0x5c, 0x00, 0xea, 
-+    0x00, 0x56, 0x00, 0x06, 0x14, 0x58, 0x00, 0x04, 0x02, 0x32, 0x00, 
-+    0x0c, 0x02, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00, 0x58, 0x82, 
-+    0x00, 0x80, 0x08, 0x2a, 0x01, 0x08, 0x00, 0x5c, 0x00, 0x01, 0x01, 
-+    0x54, 0x00, 0x00, 0x01, 0x62, 0x00, 0x08, 0x04, 0x64, 0x00, 0x10, 
-+    0x00, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00, 0x58, 0x2a, 0x01, 
-+    0x08, 0x00, 0x5c, 0x00, 0xe8, 0x00, 0x52, 0x00, 0x08, 0x00, 0x54, 
-+    0x00, 0x00, 0x01, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00, 0x58, 
-+    0x20, 0xc5, 0x0e};
++/* The Windows driver's table, before the sensor's own values go in. */
++static const guint8 goodix_52xd_config[] = {
++    0x70, 0x11, 0x60, 0x71, 0x2c, 0x9d, 0x2c, 0xc9, 0x1c, 0xe5, 0x18, 0xfd,
++    0x00, 0xfd, 0x00, 0xfd, 0x03, 0xba, 0x00, 0x01, 0x80, 0xca, 0x00, 0x08,
++    0x00, 0x84, 0x00, 0xbe, 0xc3, 0x86, 0x00, 0xb1, 0xb6, 0x88, 0x00, 0xba,
++    0xba, 0x8a, 0x00, 0xb3, 0xb3, 0x8c, 0x00, 0xbc, 0xbc, 0x8e, 0x00, 0xb1,
++    0xb1, 0x90, 0x00, 0xbb, 0xbb, 0x92, 0x00, 0xb1, 0xb1, 0x94, 0x00, 0x00,
++    0x00, 0x96, 0x00, 0x00, 0x00, 0x98, 0x00, 0x00, 0x00, 0x9a, 0x00, 0x00,
++    0x00, 0xd2, 0x00, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0xd6, 0x00, 0x00,
++    0x00, 0xd8, 0x00, 0x00, 0x00, 0x50, 0x00, 0x01, 0x05, 0xd0, 0x00, 0x00,
++    0x00, 0x70, 0x00, 0x00, 0x00, 0x72, 0x00, 0x78, 0x56, 0x74, 0x00, 0x34,
++    0x12, 0x20, 0x00, 0x10, 0x40, 0x2a, 0x01, 0x02, 0x04, 0x22, 0x00, 0x01,
++    0x20, 0x24, 0x00, 0x32, 0x00, 0x80, 0x00, 0x01, 0x00, 0x5c, 0x00, 0x01,
++    0x01, 0x56, 0x00, 0x24, 0x20, 0x58, 0x00, 0x01, 0x02, 0x32, 0x00, 0x04,
++    0x02, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00, 0x58, 0x82, 0x00, 0x7f,
++    0x08, 0x2a, 0x01, 0x82, 0x07, 0x22, 0x00, 0x01, 0x20, 0x24, 0x00, 0x14,
++    0x00, 0x80, 0x00, 0x01, 0x40, 0x5c, 0x00, 0x00, 0x01, 0x56, 0x00, 0x06,
++    0x14, 0x58, 0x00, 0x04, 0x02, 0x32, 0x00, 0x0c, 0x02, 0x66, 0x00, 0x00,
++    0x02, 0x7c, 0x00, 0x00, 0x58, 0x82, 0x00, 0x7f, 0x08, 0x2a, 0x01, 0x08,
++    0x00, 0x5c, 0x00, 0x01, 0x01, 0x54, 0x00, 0x00, 0x01, 0x62, 0x00, 0x08,
++    0x04, 0x64, 0x00, 0x10, 0x00, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00,
++    0x58, 0x2a, 0x01, 0x08, 0x00, 0x5c, 0x00, 0xfb, 0x00, 0x52, 0x00, 0x08,
++    0x00, 0x54, 0x00, 0x00, 0x01, 0x66, 0x00, 0x00, 0x02, 0x7c, 0x00, 0x00,
++    0x58, 0x20, 0x02, 0xfc,
++};
 +
 +static const FpIdEntry id_table[] = {
 +    {.vid = 0x27c6, .pid = 0x521d},
@@ -5615,9 +5673,6 @@ index 00000000..587ad462
 +};
 +
 +static void write_sensor_complete(FpDevice *dev, gpointer user_data, GError *error) ;
-+static void receive_fdt_down_ack(FpDevice* dev, guint8* data, guint16 len,
-+                           gpointer ssm, GError* err);
-\ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/goodix_proto.c w/libfprint/drivers/goodixtls/goodix_proto.c
 new file mode 100644
 index 00000000..1b2aafa8
