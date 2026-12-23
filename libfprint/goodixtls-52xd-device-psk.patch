@@ -2232,7 +2232,7 @@ index 00000000..80aabcd3
 \ No newline at end of file
 diff --git c/libfprint/drivers/goodixtls/goodix.c w/libfprint/drivers/goodixtls/goodix.c
 new file mode 100644
-index 00000000..eb4281e7
+index 00000000..fad0bf65
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix.c
 @@ -0,0 +1,1446 @@
@@ -3547,7 +3547,7 @@ index 00000000..eb4281e7
 +    goodix_tls_client_send(priv->tls_hop, data, length);
 +
 +    const guint16 size = -1;
-+    guint8* buff = malloc(size);
++    g_autofree guint8* buff = g_malloc(size);
 +    GError* err = NULL;
 +    int read_size = goodix_tls_server_receive(priv->tls_hop, buff, size, &err);
 +    if (read_size <= 0) {
