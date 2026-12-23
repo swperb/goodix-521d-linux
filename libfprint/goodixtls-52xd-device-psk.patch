@@ -4217,10 +4217,10 @@ index 00000000..c0ce0703
 +                            GPtrArray* templates, gint* match, GError** error);
 diff --git c/libfprint/drivers/goodixtls/goodix52xd.c w/libfprint/drivers/goodixtls/goodix52xd.c
 new file mode 100644
-index 00000000..3610d5de
+index 00000000..411c3aeb
 --- /dev/null
 +++ w/libfprint/drivers/goodixtls/goodix52xd.c
-@@ -0,0 +1,1381 @@
+@@ -0,0 +1,1383 @@
 +// Goodix Tls driver for libfprint
 +
 +// Copyright (C) 2021 Alexander Meiler <alex.meiler@protonmail.com>
@@ -5583,6 +5583,8 @@ index 00000000..3610d5de
 +  dev_class->id_table = id_table;
 +
 +  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++  /* The sensor rests while it waits for a finger. */
++  dev_class->temp_hot_seconds = -1;
 +
 +  // TODO
 +  img_dev_class->bz3_threshold = 24;
